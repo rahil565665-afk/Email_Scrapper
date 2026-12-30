@@ -1,7 +1,7 @@
-import csv, io, json, logging, os, uuid
+import csv, hashlib, hmac, io, json, logging, os, time, uuid
 from pathlib import Path
 from typing import Annotated
-from fastapi import FastAPI, Depends, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, Depends, File, Form, Header, HTTPException, UploadFile, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -11,7 +11,7 @@ from app.db import get_db
 from app.ingestion import create_import
 from app.jobs import pipeline_mode, set_pipeline_mode, retry_failed_jobs
 from app.models import (Firm, Domain, DomainCandidate, CrawlJob, Email, EmailObservation,
-                        SuppressionEntry, SourceImport, SourceRecord, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
+                        SuppressionEntry, SourceImport, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
 from app.normalize import normalize_url, registrable_domain
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
@@ -19,12 +19,62 @@ log=logging.getLogger("email_scrapper.api")
 app=FastAPI(title="Law Firm Email Discovery",version="0.1.0")
 IMPORT_DIR=Path(settings.import_dir); IMPORT_DIR.mkdir(parents=True,exist_ok=True)
 
-def require_admin(token: Annotated[str|None,Header(alias="X-Admin-Token")]=None):
-    if not settings.admin_api_token:
-        if settings.environment=="production": raise HTTPException(503,"ADMIN_API_TOKEN must be configured")
+def _session_signature(expires_at:int)->str:
+    secret=settings.dashboard_session_secret or settings.dashboard_password
+    if not secret: return ""
+    payload=f"law-firm-email-discovery:{expires_at}".encode()
+    return hmac.new(secret.encode(),payload,hashlib.sha256).hexdigest()
+
+def _valid_session(value:str|None)->bool:
+    if not value or "." not in value: return False
+    try:
+        expires_raw,signature=value.split(".",1)
+        expires_at=int(expires_raw)
+    except (ValueError,TypeError):
+        return False
+    if expires_at < int(time.time()) or expires_at > int(time.time())+settings.dashboard_session_seconds+60:
+        return False
+    expected=_session_signature(expires_at)
+    return bool(expected) and hmac.compare_digest(signature,expected)
+
+def require_admin(request:Request,token:Annotated[str|None,Header(alias="X-Admin-Token")]=None):
+    # Browser users authenticate once and receive an HTTP-only signed session cookie.
+    if _valid_session(request.cookies.get("lfd_session")):
         return True
-    if token!=settings.admin_api_token: raise HTTPException(401,"Invalid admin token")
+    # Header authentication remains available for local scripts and compatibility.
+    if settings.admin_api_token and token and hmac.compare_digest(token,settings.admin_api_token):
+        return True
+    if settings.environment=="production":
+        raise HTTPException(401,"Authentication required")
+    if settings.admin_api_token and token!=settings.admin_api_token:
+        raise HTTPException(401,"Invalid admin token")
     return True
+
+class LoginRequest(BaseModel):
+    password:str=Field(min_length=1,max_length=256)
+
+@app.post("/api/auth/login")
+def login(payload:LoginRequest,response:Response):
+    expected=settings.dashboard_password or settings.admin_api_token
+    if not expected or not settings.dashboard_session_secret:
+        raise HTTPException(503,"Dashboard password/session secret is not configured")
+    if not hmac.compare_digest(payload.password,expected):
+        raise HTTPException(401,"Incorrect password")
+    expires_at=int(time.time())+settings.dashboard_session_seconds
+    response.set_cookie("lfd_session",f"{expires_at}.{_session_signature(expires_at)}",
+        max_age=settings.dashboard_session_seconds,httponly=True,
+        secure=settings.environment=="production",samesite="lax",path="/")
+    return {"authenticated":True,"expires_at":expires_at}
+
+@app.get("/api/auth/me",dependencies=[Depends(require_admin)])
+def auth_me():
+    return {"authenticated":True,"session_seconds":settings.dashboard_session_seconds}
+
+@app.post("/api/auth/logout")
+def logout(response:Response):
+    response.delete_cookie("lfd_session",path="/",httponly=True,
+        secure=settings.environment=="production",samesite="lax")
+    return {"authenticated":False}
 
 class DomainAssignment(BaseModel):
     website_url:str
@@ -36,7 +86,12 @@ class SuppressionRequest(BaseModel):
 @app.get("/health")
 def health(db:Session=Depends(get_db)):
     db.execute(select(1))
-    return {"status":"ok","database":"ok"}
+    return {"status":"ok","database":"ok","execution":"serverless-compatible-api"}
+
+@app.get("/api/system/status")
+def system_status():
+    return {"api":"online","database_configured":bool(settings.database_url and "localhost" not in settings.database_url),
+            "worker_mode":"external-worker-required","environment":settings.environment}
 
 @app.get("/")
 def dashboard():
@@ -70,10 +125,8 @@ def stats(db:Session=Depends(get_db)):
     count=lambda model: db.scalar(select(func.count()).select_from(model)) or 0
     grouped=dict(db.execute(select(CrawlJob.status,func.count()).group_by(CrawlJob.status)).all())
     return {
-        "source_imports":count(SourceImport),"source_records":count(SourceRecord),"firms":count(Firm),"domains":count(Domain),
+        "source_imports":count(SourceImport),"firms":count(Firm),"domains":count(Domain),
         "verified_domains":db.scalar(select(func.count()).select_from(Domain).where(Domain.verification_status=="verified")) or 0,
-        "queued_crawl_jobs":db.scalar(select(func.count()).select_from(CrawlJob).where(CrawlJob.job_type=="crawl",CrawlJob.status.in_(["queued","retryable"]))) or 0,
-        "running_crawl_jobs":db.scalar(select(func.count()).select_from(CrawlJob).where(CrawlJob.job_type=="crawl",CrawlJob.status=="running")) or 0,
         "pending_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="pending")) or 0,
         "crawled_domains":db.scalar(select(func.count(func.distinct(Domain.id))).join(CrawlJob, CrawlJob.domain_id==Domain.id).where(CrawlJob.status=="completed",CrawlJob.job_type=="crawl")) or 0,
         "emails":count(Email),"observations":count(EmailObservation),"suppressed":count(SuppressionEntry),
@@ -136,13 +189,11 @@ def review_candidate(candidate_id:int,decision:str,db:Session=Depends(get_db)):
     row.review_status="accepted" if decision=="accept" else "rejected"; row.reviewed_at=utcnow()
     if decision=="accept":
         firm=db.get(Firm,row.firm_id); url=normalize_url(row.candidate_url); dn=registrable_domain(url)
-        domain=db.scalar(select(Domain).where(Domain.firm_id==firm.id,Domain.registrable_domain==dn))
-        if not domain:
-            domain=Domain(firm_id=firm.id,domain=dn,registrable_domain=dn,website_url=url,discovery_source=row.source,
-                          confidence_score=row.confidence_score,verification_status="verified",verification_evidence=row.evidence)
-            db.add(domain); db.flush()
-            from app.ingestion import enqueue
-            enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
+        domain=Domain(firm_id=firm.id,domain=dn,registrable_domain=dn,website_url=url,discovery_source=row.source,
+                      confidence_score=row.confidence_score,verification_status="verified",verification_evidence=row.evidence)
+        db.add(domain); db.flush()
+        from app.ingestion import enqueue
+        enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
     db.commit(); return {"status":row.review_status}
 
 @app.get("/api/emails",dependencies=[Depends(require_admin)])

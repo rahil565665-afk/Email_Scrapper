@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     app_name: str = "Law Firm Email Discovery"
     environment: str = "development"
     admin_api_token: str = ""
+    dashboard_password: str = ""
+    dashboard_session_secret: str = ""
+    dashboard_session_seconds: int = 28800
     database_url: str = "postgresql+psycopg://scraper:scraper@localhost:5432/scraper"
     import_dir: str = "./data/imports"
 
