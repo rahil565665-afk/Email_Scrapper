@@ -1,5 +1,8 @@
+import os
 from functools import lru_cache
+from urllib.parse import unquote, urlsplit
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +17,8 @@ class Settings(BaseSettings):
     dashboard_session_seconds: int = 28800
     database_url: str = "postgresql+psycopg://scraper:scraper@localhost:5432/scraper"
     import_dir: str = "./data/imports"
+    # True only when the API and crawler workers mount the same persistent directory.
+    import_storage_shared: bool = False
 
     worker_poll_seconds: float = 2.0
     worker_lease_seconds: int = 300
@@ -38,6 +43,41 @@ class Settings(BaseSettings):
     domain_search_api_key: str = ""
     common_crawl_index_url: str = ""
     common_crawl_max_urls: int = 100
+
+    @model_validator(mode="after")
+    def validate_local_production_stack(self):
+        # Vercel is supported for the password-protected control plane only.
+        # Its environment is intentionally not required to have local Docker
+        # storage or a long-running worker.
+        is_vercel = os.getenv("VERCEL", "").strip() == "1" or bool(os.getenv("VERCEL_URL"))
+        if self.environment.casefold() == "production" and not is_vercel:
+            if len(self.admin_api_token) < 32 or "replace-with" in self.admin_api_token.casefold():
+                raise ValueError("Set a unique ADMIN_API_TOKEN of at least 32 characters in .env.")
+            if len(self.dashboard_password) < 12 or "replace-with" in self.dashboard_password.casefold():
+                raise ValueError("Set a unique DASHBOARD_PASSWORD of at least 12 characters in .env.")
+            if len(self.dashboard_session_secret) < 32 or "replace-with" in self.dashboard_session_secret.casefold():
+                raise ValueError("Set a unique DASHBOARD_SESSION_SECRET of at least 32 characters in .env.")
+            database = urlsplit(self.database_url.strip())
+            database_password = unquote(database.password or "")
+            if (
+                database.scheme not in {"postgres", "postgresql", "postgresql+psycopg"}
+                or not database.hostname
+                or not database.username
+                or not database.path.strip("/")
+                or len(database_password) < 16
+                or "replace-with" in database_password.casefold()
+                or "change-me" in database_password.casefold()
+            ):
+                raise ValueError(
+                    "DATABASE_URL must point to PostgreSQL and use a non-placeholder password of at least 16 characters."
+                )
+            if "mailto:" not in self.crawl_user_agent.casefold() or "@example.com" in self.crawl_user_agent.casefold():
+                raise ValueError("Set CRAWL_USER_AGENT with a monitored, real operator email address.")
+            if not self.import_storage_shared:
+                raise ValueError(
+                    "IMPORT_STORAGE_SHARED must be true when running the local production API/worker stack."
+                )
+        return self
 
 
 @lru_cache

@@ -51,7 +51,7 @@ h2{font-size:16px;margin:0 0 14px}.toolbar{display:flex;flex-wrap:wrap;gap:9px;a
  <section class="card">
   <div class="section-title"><h2>Import law-firm records</h2><span class="pill">CSV · JSON · JSONL</span></div>
   <div class="toolbar"><input id="file" type="file" accept=".csv,.json,.jsonl,.ndjson" disabled><input id="source" value="user_upload" placeholder="Source name"><button id="upload" disabled>Upload and queue</button></div>
-  <p class="muted">Vercel Functions have request-body limits and temporary storage. Large dataset uploads must be routed to persistent storage and the external worker service; this form remains disabled until that data plane is connected.</p>
+  <p class="muted">Uploads are enabled only when PostgreSQL, the shared persistent import volume, and a live crawler worker are connected. The local Docker Compose deployment provides all three.</p>
  </section>
  <div class="grid">
   <section class="card"><div class="section-title"><h2>Domain candidates · manual review</h2><button class="secondary" id="refreshCandidates" disabled>Refresh</button></div><div class="table-wrap"><table><thead><tr><th>Firm / website</th><th>Score</th><th>Decision</th></tr></thead><tbody id="candidates"><tr><td colspan="3" class="muted">Database not connected</td></tr></tbody></table></div></section>
@@ -70,35 +70,42 @@ function showLogin(){ $("login").hidden=false;$("app").hidden=true;$("logout").h
 function showApp(){ $("login").hidden=true;$("app").hidden=false;$("logout").hidden=false}
 $("loginForm").addEventListener("submit",async e=>{e.preventDefault();$("loginButton").disabled=true;$("loginError").textContent="";try{await api("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("password").value})});$("password").value="";showApp();await initialize()}catch(err){$("loginError").textContent=err.message}finally{$("loginButton").disabled=false}});
 $("logout").onclick=async()=>{try{await fetch("/api/auth/logout",{method:"POST",credentials:"same-origin"})}finally{showLogin();notify("Signed out")}};
-function toggleControls(enabled){document.querySelectorAll("[data-mode],#retry,#refreshCandidates,#refreshErrors,#refreshWorkers,#emailQuery,#searchEmails").forEach(x=>x.disabled=!enabled);$("file").disabled=true;$("source").disabled=true;$("upload").disabled=true;$("export").setAttribute("aria-disabled",String(!enabled));if(!enabled)$("export").removeAttribute("href");else $("export").href="/api/export.csv"}
+function toggleControls(processingEnabled,databaseEnabled=processingEnabled){document.querySelectorAll("[data-mode],#retry,#file,#source,#upload").forEach(x=>x.disabled=!processingEnabled);document.querySelectorAll("#refreshCandidates,#refreshErrors,#refreshWorkers,#emailQuery,#searchEmails").forEach(x=>x.disabled=!databaseEnabled);$("export").setAttribute("aria-disabled",String(!databaseEnabled));if(!databaseEnabled)$("export").removeAttribute("href");else $("export").href="/api/export.csv"}
 async function initialize(){
  showApp();
  try{
   const status=await api("/api/system/status");
   if(!status.database_configured){
    $("connectionNotice").className="notice";
-   $("connectionNotice").innerHTML="<strong>Dashboard is deployed and password-protected. Processing is not connected yet.</strong>The API is running on Vercel, but this project still needs a persistent PostgreSQL DATABASE_URL and at least one external long-running crawler worker. Vercel Functions cannot replace the repository's shared-volume Docker worker setup. No firm data or crawl jobs can be processed until those services are connected.";
-   $("pipelineState").textContent="Data plane not connected";toggleControls(false);return;
+   $("connectionNotice").innerHTML="<strong>Persistent PostgreSQL is not connected.</strong>Start the local Docker Compose stack and check the database logs. The Vercel deployment is dashboard-only; run the full processing stack locally with Docker Compose.";
+   $("pipelineState").textContent="Database not connected";toggleControls(false,false);return;
   }
   const stats=await api("/api/stats");
-  $("connectionNotice").className="notice good";
-  $("connectionNotice").innerHTML="<strong>Database connected</strong>Queue status is available. A live worker heartbeat is still required before imports and crawl actions are enabled.";
   $("pipelineState").textContent=stats.pipeline_mode;
-  $("stats").innerHTML=[["Firms imported",stats.source_records],["Verified domains",stats.verified_domains],["Emails discovered",stats.emails],["Failed jobs",stats.failed_jobs]].map(x=>'<div class="stat"><div class="k">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>').join("");
-  await Promise.all([loadCandidates(),loadErrors(),loadWorkers(),loadEmails()]);
-  const workers=await api("/api/workers");
-  const live=workers.some(w=>(Date.now()-Date.parse(w.last_seen_at))<120000);
-  $("connectionNotice").className=live?"notice good":"notice";
-  $("connectionNotice").innerHTML=live?"<strong>Database and crawler worker connected</strong>Control panel is operational.":"<strong>Database connected; no active crawler heartbeat detected</strong>Start the external worker service before importing or running a crawl.";
-  toggleControls(live);
- }catch(err){$("connectionNotice").className="notice bad";$("connectionNotice").innerHTML="<strong>Data service unavailable</strong>"+escapeHtml(err.message)+"<br>Check DATABASE_URL and the PostgreSQL migration status in the Vercel project."}
+  $("stats").innerHTML=[["Firms imported",stats.firms],["Verified domains",stats.verified_domains],["Emails discovered",stats.emails],["Failed jobs",stats.failed_jobs]].map(x=>'<div class="stat"><div class="k">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>').join("");
+  const results=await Promise.all([loadCandidates(),loadErrors(),loadWorkers(),loadEmails()]);
+  const workers=results[2]||[];
+  const live=status.worker_connected&&workers.some(w=>(Date.now()-Date.parse(w.last_seen_at))<120000);
+  const processingReady=Boolean(status.imports_supported&&live);
+  if(!status.storage_configured){
+   $("connectionNotice").className="notice";
+   $("connectionNotice").innerHTML="<strong>Shared import storage is not connected.</strong>Use the provided Docker Compose deployment so the API and crawler workers share the persistent /data volume. Serverless temporary storage is not supported for imports.";
+  }else if(!live){
+   $("connectionNotice").className="notice";
+   $("connectionNotice").innerHTML="<strong>Database and storage connected; no live crawler worker detected.</strong>Start or restart the worker container, then use Refresh workers to recheck.";
+  }else{
+   $("connectionNotice").className="notice good";
+   $("connectionNotice").innerHTML="<strong>Processing services connected.</strong>PostgreSQL, shared import storage, and a live crawler worker are available.";
+  }
+  toggleControls(processingReady,true);
+ }catch(err){$("connectionNotice").className="notice bad";$("connectionNotice").innerHTML="<strong>Data service unavailable</strong>"+escapeHtml(err.message)+"<br>Check Docker Compose logs with: docker compose logs --tail=100 api worker"}
 }
 async function loadCandidates(){const rows=await api("/api/domain-candidates");$("candidates").innerHTML=rows.map(x=>'<tr><td><b>'+escapeHtml(x.firm)+'</b><br><a href="'+escapeHtml(x.url)+'" target="_blank" rel="noopener">'+escapeHtml(x.url)+'</a></td><td>'+x.score+'</td><td><button onclick="review('+x.id+',\'accept\')">Accept</button> <button class="secondary" onclick="review('+x.id+',\'reject\')">Reject</button></td></tr>').join("")||'<tr><td colspan="3" class="muted">No pending candidates</td></tr>'}
 async function loadErrors(){const rows=await api("/api/errors");$("errors").innerHTML=rows.map(x=>'<tr><td>'+escapeHtml(x.domain||"—")+'</td><td>'+escapeHtml(x.operation)+'</td><td>'+escapeHtml(x.category+": "+x.message)+'</td></tr>').join("")||'<tr><td colspan="3" class="muted">No errors recorded</td></tr>'}
-async function loadWorkers(){const rows=await api("/api/workers");$("workers").innerHTML=rows.map(x=>'<tr><td>'+escapeHtml(x.worker_id)+'</td><td>'+escapeHtml(x.hostname)+'</td><td>'+escapeHtml(x.last_seen_at)+'</td><td>'+escapeHtml(x.job_id??"Idle")+'</td></tr>').join("")||'<tr><td colspan="4" class="muted">No worker heartbeats</td></tr>'}
+async function loadWorkers(){const rows=await api("/api/workers");$("workers").innerHTML=rows.map(x=>'<tr><td>'+escapeHtml(x.worker_id)+'</td><td>'+escapeHtml(x.hostname)+'</td><td>'+escapeHtml(x.last_seen_at)+'</td><td>'+escapeHtml(x.job_id??"Idle")+'</td></tr>').join("")||'<tr><td colspan="4" class="muted">No worker heartbeats</td></tr>';return rows}
 async function loadEmails(){const rows=await api("/api/emails?q="+encodeURIComponent($("emailQuery").value));$("emails").innerHTML=rows.map(x=>'<tr><td>'+escapeHtml(x.email)+'</td><td>'+escapeHtml(x.firm)+'</td><td>'+escapeHtml(x.domain)+'</td><td>'+escapeHtml(x.category)+'</td><td>'+escapeHtml(x.syntax_status)+" / "+escapeHtml(x.mx_status)+'</td><td><a href="'+escapeHtml(x.source_url)+'" target="_blank" rel="noopener">View source</a></td></tr>').join("")||'<tr><td colspan="6" class="muted">No matching emails</td></tr>'}
 window.review=async(id,decision)=>{try{await api("/api/domain-candidates/"+id+"/review?decision="+decision,{method:"POST"});await loadCandidates()}catch(e){notify(e.message)}};
-$("refreshCandidates").onclick=()=>loadCandidates().catch(e=>notify(e.message));$("refreshErrors").onclick=()=>loadErrors().catch(e=>notify(e.message));$("refreshWorkers").onclick=()=>loadWorkers().catch(e=>notify(e.message));$("searchEmails").onclick=()=>loadEmails().catch(e=>notify(e.message));
+$("refreshCandidates").onclick=()=>loadCandidates().catch(e=>notify(e.message));$("refreshErrors").onclick=()=>loadErrors().catch(e=>notify(e.message));$("refreshWorkers").onclick=()=>initialize().catch(e=>notify(e.message));$("searchEmails").onclick=()=>loadEmails().catch(e=>notify(e.message));
 $("upload").onclick=async()=>{const file=$("file").files[0];if(!file)return notify("Choose a file first");const body=new FormData();body.append("file",file);body.append("source_name",$("source").value);try{await api("/api/imports",{method:"POST",body});notify("Import queued");await initialize()}catch(e){notify(e.message)}};
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=async()=>{try{await api("/api/pipeline/"+b.dataset.mode,{method:"POST"});await initialize()}catch(e){notify(e.message)}});
 $("retry").onclick=async()=>{try{const r=await api("/api/jobs/retry-failed",{method:"POST"});notify("Retried "+r.retried+" jobs");await initialize()}catch(e){notify(e.message)}};

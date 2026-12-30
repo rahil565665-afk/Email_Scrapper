@@ -5,3 +5,36 @@ def test_only_same_verified_registrable_domain():
 def test_url_cleaning_drops_query_and_fragments():
     assert _clean_url("https://firm.com/contact?utm_source=x#team")=="https://firm.com/contact"
     assert _clean_url("https://firm.com/file.pdf") is None
+
+
+def test_request_guard_rejects_private_dns_targets(monkeypatch):
+    import httpx
+    import pytest
+    from app.crawler import CrawlError, _assert_safe_request_target
+
+    monkeypatch.setattr(
+        "app.crawler.socket.getaddrinfo",
+        lambda host, port, type: [(None, None, None, None, ("10.0.0.5", port))],
+    )
+    with pytest.raises(CrawlError, match="non-public IP"):
+        _assert_safe_request_target(httpx.Request("GET", "https://firm.com"), "firm.com")
+
+
+def test_request_guard_allows_public_same_site_target(monkeypatch):
+    import httpx
+    from app.crawler import _assert_safe_request_target
+
+    monkeypatch.setattr(
+        "app.crawler.socket.getaddrinfo",
+        lambda host, port, type: [(None, None, None, None, ("93.184.216.34", port))],
+    )
+    _assert_safe_request_target(httpx.Request("GET", "https://www.firm.com/contact"), "firm.com")
+
+
+def test_request_guard_rejects_external_redirect_before_request(monkeypatch):
+    import httpx
+    import pytest
+    from app.crawler import CrawlError, _assert_safe_request_target
+
+    with pytest.raises(CrawlError, match="outside the verified firm domain"):
+        _assert_safe_request_target(httpx.Request("GET", "https://other.example/contact"), "firm.com")
