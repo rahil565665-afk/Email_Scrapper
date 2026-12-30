@@ -51,24 +51,28 @@ class Settings(BaseSettings):
         # storage or a long-running worker.
         is_vercel = os.getenv("VERCEL", "").strip() == "1" or bool(os.getenv("VERCEL_URL"))
         if self.environment.casefold() == "production" and not is_vercel:
-            if len(self.admin_api_token) < 32:
-                raise ValueError("ADMIN_API_TOKEN must contain at least 32 characters in production.")
+            if len(self.admin_api_token) < 32 or "replace-with" in self.admin_api_token.casefold():
+                raise ValueError("Set a unique ADMIN_API_TOKEN of at least 32 characters in .env.")
             if len(self.dashboard_password) < 12 or "replace-with" in self.dashboard_password.casefold():
                 raise ValueError("Set a unique DASHBOARD_PASSWORD of at least 12 characters in .env.")
-            if len(self.dashboard_session_secret) < 32:
-                raise ValueError("DASHBOARD_SESSION_SECRET must contain at least 32 characters in production.")
+            if len(self.dashboard_session_secret) < 32 or "replace-with" in self.dashboard_session_secret.casefold():
+                raise ValueError("Set a unique DASHBOARD_SESSION_SECRET of at least 32 characters in .env.")
             database = urlsplit(self.database_url.strip())
+            database_password = unquote(database.password or "")
             if (
                 database.scheme not in {"postgres", "postgresql", "postgresql+psycopg"}
                 or not database.hostname
                 or not database.username
                 or not database.path.strip("/")
-                or not database.password
-                or len(unquote(database.password)) < 16
+                or len(database_password) < 16
+                or "replace-with" in database_password.casefold()
+                or "change-me" in database_password.casefold()
             ):
                 raise ValueError(
-                    "DATABASE_URL must point to PostgreSQL and use a password of at least 16 characters."
+                    "DATABASE_URL must point to PostgreSQL and use a non-placeholder password of at least 16 characters."
                 )
+            if "mailto:" not in self.crawl_user_agent.casefold() or "@example.com" in self.crawl_user_agent.casefold():
+                raise ValueError("Set CRAWL_USER_AGENT with a monitored, real operator email address.")
             if not self.import_storage_shared:
                 raise ValueError(
                     "IMPORT_STORAGE_SHARED must be true when running the local production API/worker stack."
