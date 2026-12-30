@@ -174,11 +174,13 @@ def crawl_verified_domain(db,domain):
                     status=validate_business_email(item.normalized_email)
                     email=Email(normalized_email=item.normalized_email,syntax_status=status.syntax_status,
                                 dns_status=status.dns_status,mx_status=status.mx_status); db.add(email); db.flush()
-                obs=db.scalar(select(EmailObservation.id).where(EmailObservation.email_id==email.id,EmailObservation.page_id==page.id))
-                if not obs:
+                obs=db.scalar(select(EmailObservation).where(EmailObservation.email_id==email.id,EmailObservation.page_id==page.id))
+                if obs:
+                    obs.last_seen=utcnow()
+                else:
                     db.add(EmailObservation(email_id=email.id,firm_id=domain.firm_id,domain_id=domain.id,page_id=page.id,
-                        source_url=final_url,original_representation=item.original_representation,
-                        extraction_method=item.extraction_method,context_snippet=item.context_snippet,
+                        source_url=final_url,original_representation=item.original_representation[:500],
+                        extraction_method=item.extraction_method,context_snippet=item.context_snippet[:1000],
                         confidence_score=item.confidence_score,email_category=item.email_category))
                     emails+=1
             row.status="completed"; row.last_error=None

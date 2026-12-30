@@ -11,7 +11,7 @@ from app.db import get_db
 from app.ingestion import create_import
 from app.jobs import pipeline_mode, set_pipeline_mode, retry_failed_jobs
 from app.models import (Firm, Domain, DomainCandidate, CrawlJob, Email, EmailObservation,
-                        SuppressionEntry, SourceImport, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
+                        SuppressionEntry, SourceImport, SourceRecord, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
 from app.normalize import normalize_url, registrable_domain
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
@@ -70,8 +70,10 @@ def stats(db:Session=Depends(get_db)):
     count=lambda model: db.scalar(select(func.count()).select_from(model)) or 0
     grouped=dict(db.execute(select(CrawlJob.status,func.count()).group_by(CrawlJob.status)).all())
     return {
-        "source_imports":count(SourceImport),"firms":count(Firm),"domains":count(Domain),
+        "source_imports":count(SourceImport),"source_records":count(SourceRecord),"firms":count(Firm),"domains":count(Domain),
         "verified_domains":db.scalar(select(func.count()).select_from(Domain).where(Domain.verification_status=="verified")) or 0,
+        "queued_crawl_jobs":db.scalar(select(func.count()).select_from(CrawlJob).where(CrawlJob.job_type=="crawl",CrawlJob.status.in_(["queued","retryable"]))) or 0,
+        "running_crawl_jobs":db.scalar(select(func.count()).select_from(CrawlJob).where(CrawlJob.job_type=="crawl",CrawlJob.status=="running")) or 0,
         "pending_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="pending")) or 0,
         "crawled_domains":db.scalar(select(func.count(func.distinct(Domain.id))).join(CrawlJob, CrawlJob.domain_id==Domain.id).where(CrawlJob.status=="completed",CrawlJob.job_type=="crawl")) or 0,
         "emails":count(Email),"observations":count(EmailObservation),"suppressed":count(SuppressionEntry),
@@ -134,11 +136,13 @@ def review_candidate(candidate_id:int,decision:str,db:Session=Depends(get_db)):
     row.review_status="accepted" if decision=="accept" else "rejected"; row.reviewed_at=utcnow()
     if decision=="accept":
         firm=db.get(Firm,row.firm_id); url=normalize_url(row.candidate_url); dn=registrable_domain(url)
-        domain=Domain(firm_id=firm.id,domain=dn,registrable_domain=dn,website_url=url,discovery_source=row.source,
-                      confidence_score=row.confidence_score,verification_status="verified",verification_evidence=row.evidence)
-        db.add(domain); db.flush()
-        from app.ingestion import enqueue
-        enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
+        domain=db.scalar(select(Domain).where(Domain.firm_id==firm.id,Domain.registrable_domain==dn))
+        if not domain:
+            domain=Domain(firm_id=firm.id,domain=dn,registrable_domain=dn,website_url=url,discovery_source=row.source,
+                          confidence_score=row.confidence_score,verification_status="verified",verification_evidence=row.evidence)
+            db.add(domain); db.flush()
+            from app.ingestion import enqueue
+            enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
     db.commit(); return {"status":row.review_status}
 
 @app.get("/api/emails",dependencies=[Depends(require_admin)])
