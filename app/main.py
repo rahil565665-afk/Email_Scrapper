@@ -55,7 +55,7 @@ class LoginRequest(BaseModel):
     password:str=Field(min_length=1,max_length=256)
 
 @app.post("/api/auth/login")
-def login(payload:LoginRequest,response:Response):
+def login(payload:LoginRequest,request:Request,response:Response):
     expected=settings.dashboard_password or settings.admin_api_token
     if not expected or not settings.dashboard_session_secret:
         raise HTTPException(503,"Dashboard password/session secret is not configured")
@@ -64,7 +64,7 @@ def login(payload:LoginRequest,response:Response):
     expires_at=int(time.time())+settings.dashboard_session_seconds
     response.set_cookie("lfd_session",f"{expires_at}.{_session_signature(expires_at)}",
         max_age=settings.dashboard_session_seconds,httponly=True,
-        secure=settings.environment=="production",samesite="lax",path="/")
+        secure=settings.environment=="production" and request.url.scheme.casefold()=="https",samesite="lax",path="/")
     return {"authenticated":True,"expires_at":expires_at}
 
 @app.get("/api/auth/me",dependencies=[Depends(require_admin)])
@@ -72,9 +72,9 @@ def auth_me():
     return {"authenticated":True,"session_seconds":settings.dashboard_session_seconds}
 
 @app.post("/api/auth/logout")
-def logout(response:Response):
+def logout(response:Response,request:Request):
     response.delete_cookie("lfd_session",path="/",httponly=True,
-        secure=settings.environment=="production",samesite="lax")
+        secure=settings.environment=="production" and request.url.scheme.casefold()=="https",samesite="lax")
     return {"authenticated":False}
 
 class DomainAssignment(BaseModel):
