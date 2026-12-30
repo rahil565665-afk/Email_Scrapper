@@ -91,7 +91,7 @@ def health(db:Session=Depends(get_db)):
 @app.get("/api/system/status")
 def system_status():
     return {"api":"online","database_configured":bool(settings.database_url and "localhost" not in settings.database_url),
-            "worker_mode":"external-worker-required","environment":settings.environment}
+            "worker_mode":"external-worker-required","imports_supported":False,"environment":settings.environment}
 
 @app.get("/")
 def dashboard():

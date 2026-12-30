@@ -70,7 +70,7 @@ function showLogin(){ $("login").hidden=false;$("app").hidden=true;$("logout").h
 function showApp(){ $("login").hidden=true;$("app").hidden=false;$("logout").hidden=false}
 $("loginForm").addEventListener("submit",async e=>{e.preventDefault();$("loginButton").disabled=true;$("loginError").textContent="";try{await api("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("password").value})});$("password").value="";showApp();await initialize()}catch(err){$("loginError").textContent=err.message}finally{$("loginButton").disabled=false}});
 $("logout").onclick=async()=>{try{await fetch("/api/auth/logout",{method:"POST",credentials:"same-origin"})}finally{showLogin();notify("Signed out")}};
-function toggleControls(enabled){document.querySelectorAll("[data-mode],#retry,#file,#source,#upload,#refreshCandidates,#refreshErrors,#refreshWorkers,#emailQuery,#searchEmails").forEach(x=>x.disabled=!enabled);$("export").setAttribute("aria-disabled",String(!enabled));if(!enabled)$("export").removeAttribute("href");else $("export").href="/api/export.csv"}
+function toggleControls(enabled){document.querySelectorAll("[data-mode],#retry,#refreshCandidates,#refreshErrors,#refreshWorkers,#emailQuery,#searchEmails").forEach(x=>x.disabled=!enabled);$("file").disabled=true;$("source").disabled=true;$("upload").disabled=true;$("export").setAttribute("aria-disabled",String(!enabled));if(!enabled)$("export").removeAttribute("href");else $("export").href="/api/export.csv"}
 async function initialize(){
  showApp();
  try{
