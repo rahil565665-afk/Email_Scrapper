@@ -1,0 +1,200 @@
+import logging, re, time, urllib.robotparser, xml.etree.ElementTree as ET
+from types import SimpleNamespace
+from datetime import timedelta
+from urllib.parse import urljoin, urlparse, urldefrag
+import httpx
+from bs4 import BeautifulSoup
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from app.config import settings
+from app.models import CrawlUrl, CrawledPage, Email, EmailObservation, SuppressionEntry, utcnow
+from app.extraction import extract_emails
+from app.validation import validate_business_email
+
+log=logging.getLogger(__name__)
+class CrawlError(RuntimeError):
+    def __init__(self,message,retryable=True,retry_after_seconds=None,category="crawl_error"):
+        super().__init__(message); self.retryable=retryable; self.retry_after_seconds=retry_after_seconds; self.category=category
+
+def _same_site(url,domain):
+    host=(urlparse(url).hostname or "").lower().rstrip(".")
+    return host==domain or host.endswith("."+domain)
+
+def _clean_url(url):
+    url,_=urldefrag(url)
+    p=urlparse(url)
+    if p.scheme not in {"http","https"} or not p.hostname: return None
+    if p.path.lower().endswith((".pdf",".jpg",".jpeg",".png",".gif",".zip",".doc",".docx",".xls",".xlsx")): return None
+    if any(x in p.path.lower() for x in ("/login","/wp-admin","/calendar","/events/")): return None
+    return p._replace(query="",fragment="").geturl()
+
+def _get_limited(client,url,limit):
+    # Stream response bodies so an unexpectedly large page cannot exhaust worker memory.
+    with client.stream("GET",url) as response:
+        ctype=response.headers.get("content-type","").split(";")[0].lower()
+        if response.status_code>=400 or ctype not in {"text/html","application/xhtml+xml"}:
+            return SimpleNamespace(status_code=response.status_code,url=response.url,headers=response.headers,
+                                   content=b"",text="",encoding="utf-8")
+        body=bytearray()
+        for chunk in response.iter_bytes():
+            body.extend(chunk)
+            if len(body)>limit:
+                raise CrawlError(f"Response exceeded configured {limit}-byte limit",False,category="response_too_large")
+        content=bytes(body)
+        encoding=response.encoding or "utf-8"
+        return SimpleNamespace(status_code=response.status_code,url=response.url,headers=response.headers,
+                               content=content,text=content.decode(encoding,errors="replace"),encoding=encoding)
+
+def _sitemap_urls(client,root,base,robots):
+    # Read the conventional sitemap.xml, cap its size, and only queue same-domain,
+    # robots-allowed URLs. Sitemap indexes are supported one level deep.
+    pending=[urljoin(root,"/sitemap.xml")]
+    found=[]
+    seen=set()
+    while pending and len(found)<100:
+        sitemap=pending.pop(0)
+        if sitemap in seen or not _same_site(sitemap,base) or not robots.can_fetch(settings.crawl_user_agent,sitemap):
+            continue
+        seen.add(sitemap)
+        try:
+            with client.stream("GET",sitemap) as response:
+                if response.status_code==429:
+                    retry=response.headers.get("Retry-After")
+                    try: retry=float(retry)
+                    except (TypeError,ValueError): retry=60
+                    raise CrawlError("Sitemap returned HTTP 429",True,retry,"http_429")
+                if response.status_code!=200:
+                    continue
+                body=bytearray()
+                for chunk in response.iter_bytes():
+                    body.extend(chunk)
+                    if len(body)>min(settings.crawl_max_response_bytes,1_000_000):
+                        body.clear(); break
+                if not body: continue
+            xml=ET.fromstring(bytes(body))
+        except CrawlError:
+            raise
+        except (httpx.HTTPError,ET.ParseError,ValueError):
+            continue
+        for node in xml.iter():
+            if node.tag.rsplit("}",1)[-1]!="loc" or not node.text: continue
+            candidate=_clean_url(urljoin(sitemap,node.text.strip()))
+            if not candidate or not _same_site(candidate,base): continue
+            if xml.tag.rsplit("}",1)[-1]=="sitemapindex":
+                if candidate not in seen and len(pending)<10: pending.append(candidate)
+            elif robots.can_fetch(settings.crawl_user_agent,candidate):
+                found.append(candidate)
+                if len(found)>=100: break
+    return list(dict.fromkeys(found))
+
+def _robots(client,root):
+    url=urljoin(root,"/robots.txt")
+    try:
+        r=client.get(url)
+        if r.status_code>=500: raise CrawlError(f"robots.txt HTTP {r.status_code}",True,category="robots_server_error")
+        if r.status_code in (401,403): raise CrawlError(f"robots.txt access restricted: HTTP {r.status_code}",False,category="robots_blocked")
+        if r.status_code==429:
+            retry=r.headers.get("Retry-After")
+            try: retry=float(retry)
+            except (TypeError,ValueError): retry=60
+            raise CrawlError("robots.txt returned HTTP 429",True,retry,"http_429")
+        if r.status_code>=400: return urllib.robotparser.RobotFileParser()
+        parser=urllib.robotparser.RobotFileParser(); parser.set_url(url); parser.parse(r.text.splitlines()); return parser
+    except httpx.HTTPError as exc:
+        raise CrawlError(f"Could not retrieve robots.txt: {exc}",True,category="robots_unavailable") from exc
+
+def crawl_verified_domain(db,domain):
+    if domain.verification_status!="verified": raise CrawlError("Refusing to crawl an unverified domain",False,"", "unverified_domain")
+    root=domain.website_url
+    base=domain.registrable_domain
+    headers={"User-Agent":settings.crawl_user_agent,"Accept":"text/html,application/xhtml+xml"}
+    timeout=httpx.Timeout(settings.crawl_timeout_seconds)
+    with httpx.Client(headers=headers,timeout=timeout,follow_redirects=True,max_redirects=settings.crawl_max_redirects) as client:
+        robots=_robots(client,root)
+        start=_clean_url(root)
+        if not start or not robots.can_fetch(settings.crawl_user_agent,start):
+            domain.last_crawled_at=utcnow(); db.commit(); return {"pages":0,"emails":0,"blocked":True}
+        existing=db.scalars(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc())).all()
+        if not existing:
+            db.add(CrawlUrl(domain_id=domain.id,url=start,depth=0,priority=100,status="queued")); db.commit()
+        for sitemap_url in _sitemap_urls(client,root,base,robots):
+            stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
+                domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
+            db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
+        db.commit()
+        pages=emails=0
+        visited=set()
+        while pages<settings.crawl_max_pages:
+            row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc()).limit(1))
+            if not row: break
+            url=row.url
+            if url in visited:
+                row.status="skipped"; db.commit(); continue
+            visited.add(url)
+            if not _same_site(url,base) or not robots.can_fetch(settings.crawl_user_agent,url):
+                row.status="blocked"; db.commit(); continue
+            time.sleep(settings.crawl_request_delay_seconds)
+            try:
+                response=_get_limited(client,url,settings.crawl_max_response_bytes)
+            except httpx.TooManyRedirects as exc:
+                row.status="failed"; row.last_error="Too many redirects"; db.commit(); continue
+            except httpx.HTTPError as exc:
+                row.status="queued"; row.last_error=str(exc)[:1000]; db.commit()
+                raise CrawlError(str(exc),True,category="network_error") from exc
+            if response.status_code==429:
+                retry=response.headers.get("Retry-After")
+                try: retry=float(retry)
+                except (TypeError,ValueError): retry=60
+                row.status="queued"; row.last_http_status=429; db.commit()
+                raise CrawlError("HTTP 429 rate limited",True,retry,"http_429")
+            if response.status_code in (401,403):
+                row.status="blocked"; row.last_http_status=response.status_code; db.commit()
+                raise CrawlError(f"Access blocked: HTTP {response.status_code}",False,category="http_blocked")
+            if response.status_code>=500:
+                row.status="queued"; row.last_http_status=response.status_code; db.commit()
+                raise CrawlError(f"Server error HTTP {response.status_code}",True,category="http_5xx")
+            row.last_http_status=response.status_code
+            final_url=str(response.url)
+            ctype=response.headers.get("content-type","").split(";")[0].lower()
+            if response.status_code>=400 or ctype not in {"text/html","application/xhtml+xml"} or len(response.content)>settings.crawl_max_response_bytes:
+                row.status="skipped"; row.last_error="Non-HTML, HTTP error, or response too large"; db.commit(); continue
+            if not _same_site(final_url,base):
+                row.status="blocked"; row.last_error="Cross-domain redirect"; db.commit(); continue
+            soup=BeautifulSoup(response.text,"html.parser")
+            page=db.scalar(select(CrawledPage).where(CrawledPage.domain_id==domain.id,CrawledPage.url==final_url))
+            if not page:
+                page=CrawledPage(domain_id=domain.id,url=final_url,http_status=response.status_code,content_type=ctype)
+                db.add(page); db.flush()
+            else:
+                page.http_status=response.status_code; page.content_type=ctype; page.crawl_timestamp=utcnow()
+            for item in extract_emails(response.text,final_url):
+                email=db.scalar(select(Email).where(Email.normalized_email==item.normalized_email))
+                if not email:
+                    status=validate_business_email(item.normalized_email)
+                    email=Email(normalized_email=item.normalized_email,syntax_status=status.syntax_status,
+                                dns_status=status.dns_status,mx_status=status.mx_status); db.add(email); db.flush()
+                obs=db.scalar(select(EmailObservation.id).where(EmailObservation.email_id==email.id,EmailObservation.page_id==page.id))
+                if not obs:
+                    db.add(EmailObservation(email_id=email.id,firm_id=domain.firm_id,domain_id=domain.id,page_id=page.id,
+                        source_url=final_url,original_representation=item.original_representation,
+                        extraction_method=item.extraction_method,context_snippet=item.context_snippet,
+                        confidence_score=item.confidence_score,email_category=item.email_category))
+                    emails+=1
+            row.status="completed"; row.last_error=None
+            pages+=1
+            next_urls=[]
+            if row.depth<settings.crawl_max_depth:
+                for a in soup.select("a[href]"):
+                    target=_clean_url(urljoin(final_url,a.get("href","")))
+                    if target and _same_site(target,base):
+                        text=(a.get_text(" ",strip=True)+" "+a.get("href","")).lower()
+                        priority=100 if any(k in text for k in ("contact","about","attorney","lawyer","team","location","office")) else 10
+                        next_urls.append((target,priority))
+            for target,priority in next_urls:
+                stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
+                    domain_id=domain.id,url=target,depth=row.depth+1,priority=priority,status="queued")
+                db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
+            db.commit()
+        domain.last_crawled_at=utcnow(); db.commit()
+        return {"pages":pages,"emails":emails}

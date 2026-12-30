@@ -1,0 +1,81 @@
+import logging, os, socket, threading, time, uuid
+from app.config import settings
+from app.commoncrawl import seed_common_crawl_urls
+from app.crawler import crawl_verified_domain
+from app.db import SessionLocal
+from app.discovery import discover_candidates
+from app.ingestion import process_import, enqueue
+from app.jobs import claim_next_job,complete_job,fail_job,renew_lease,write_heartbeat
+from app.models import Domain,DomainCandidate,Firm,utcnow
+logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"),format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log=logging.getLogger("email_scrapper.worker")
+class LeaseKeeper(threading.Thread):
+    def __init__(self,job_id,worker_id):
+        super().__init__(daemon=True); self.job_id=job_id; self.worker_id=worker_id; self.stop_event=threading.Event()
+    def run(self):
+        while not self.stop_event.wait(settings.worker_heartbeat_seconds):
+            db=SessionLocal()
+            try:
+                if not renew_lease(db,self.job_id,self.worker_id): return
+                write_heartbeat(db,self.worker_id,self.job_id,socket.gethostname())
+            except Exception: log.exception("Lease heartbeat failed")
+            finally: db.close()
+    def stop(self): self.stop_event.set()
+def process_job(db,job):
+    if job.job_type=="import":
+        if not job.source_import_id: raise ValueError("Import job missing source import ID")
+        return process_import(db,job.source_import_id)
+    if job.job_type=="discover":
+        firm=db.get(Firm,job.firm_id)
+        if not firm: return {"missing_firm":True}
+        info={"name":firm.name,"city":firm.city,"state":firm.state,"address":firm.address,"phone":firm.phone}
+        for match,source in discover_candidates(info):
+            candidate=db.query(DomainCandidate).filter_by(firm_id=firm.id,candidate_url=match["url"]).one_or_none()
+            if not candidate:
+                candidate=DomainCandidate(firm_id=firm.id,candidate_url=match["url"],source=source,
+                    confidence_score=match["score"],evidence=match["evidence"],review_status="pending")
+                db.add(candidate)
+            if match["auto_accept"]:
+                domain=db.query(Domain).filter_by(firm_id=firm.id,registrable_domain=match["domain"]).one_or_none()
+                if not domain:
+                    domain=Domain(firm_id=firm.id,domain=match["domain"],registrable_domain=match["domain"],
+                        website_url=match["url"],discovery_source=source,confidence_score=match["score"],
+                        verification_status="verified",verification_evidence=match["evidence"])
+                    db.add(domain); db.flush()
+                    enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
+                candidate.review_status="accepted"; candidate.reviewed_at=utcnow()
+        db.commit(); return {"candidates":True}
+    if job.job_type=="crawl":
+        domain=db.get(Domain,job.domain_id)
+        if not domain: raise ValueError("Crawl job references a missing domain")
+        seed_common_crawl_urls(db,domain)
+        return crawl_verified_domain(db,domain)
+    raise ValueError(f"Unsupported job type: {job.job_type}")
+def run_once(worker_id=None):
+    worker_id=worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+    db=SessionLocal()
+    try:
+        write_heartbeat(db,worker_id,None,socket.gethostname())
+        job=claim_next_job(db,worker_id)
+        if not job: return False
+        write_heartbeat(db,worker_id,job.id,socket.gethostname())
+        keeper=LeaseKeeper(job.id,worker_id); keeper.start()
+        try:
+            result=process_job(db,job); complete_job(db,job.id,worker_id)
+            log.info("Completed job %s (%s): %s",job.id,job.job_type,result)
+        except Exception as exc:
+            log.exception("Job %s failed",job.id)
+            fail_job(db,job,worker_id,exc,retryable=getattr(exc,"retryable",True),
+                retry_after_seconds=getattr(exc,"retry_after_seconds",None))
+        finally:
+            keeper.stop(); keeper.join(timeout=2)
+        write_heartbeat(db,worker_id,None,socket.gethostname()); return True
+    finally: db.close()
+def main():
+    worker_id=f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"; log.info("Worker started: %s",worker_id)
+    while True:
+        try:
+            if not run_once(worker_id): time.sleep(settings.worker_poll_seconds)
+        except KeyboardInterrupt: break
+        except Exception: log.exception("Worker loop failed"); time.sleep(settings.worker_poll_seconds)
+if __name__=="__main__": main()

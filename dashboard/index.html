@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Law Firm Email Discovery</title>
+<style>
+:root{font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;color:#182230;background:#f4f6f8}*{box-sizing:border-box}body{margin:0}header{background:#152536;color:#fff;padding:22px 5vw;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}header h1{font-size:20px;margin:0}main{max-width:1300px;margin:28px auto;padding:0 20px}.bar,.card{background:#fff;border:1px solid #e2e7ec;border-radius:12px;padding:18px;margin-bottom:18px}.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}input,button{font:inherit;border-radius:8px;border:1px solid #cbd3dc;padding:10px 12px}button{background:#1c5c82;color:#fff;border:0;cursor:pointer}button.secondary{background:#e8eef3;color:#1c3345}button.danger{background:#8e3434}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.stat{background:#fff;border:1px solid #e2e7ec;border-radius:10px;padding:15px}.stat small{color:#687584}.stat strong{display:block;font-size:25px;margin-top:6px}.grid{display:grid;grid-template-columns:1.2fr .8fr;gap:18px}@media(max-width:850px){.grid{grid-template-columns:1fr}}h2{font-size:17px;margin:0 0 14px}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:9px;border-bottom:1px solid #e9edf1;vertical-align:top}th{color:#617080}td a{color:#1c5c82;overflow-wrap:anywhere}.scroll{overflow:auto;max-height:420px}.muted{color:#6a7784;font-size:13px}.status{padding:4px 8px;border-radius:20px;background:#edf2f5;font-size:12px}#message{margin-left:auto;color:#d6eaf6;font-size:13px}
+</style>
+</head>
+<body>
+<header><h1>Law Firm Email Discovery</h1><div class="muted" style="color:#d5e2ec">Operator dashboard · source-backed business contacts</div></header>
+<main>
+<section class="bar"><label for="token">Admin token</label><input id="token" type="password" placeholder="X-Admin-Token" style="min-width:260px"><button class="secondary" id="save">Save token</button><button id="refresh">Refresh</button><span id="message"></span></section>
+<section class="stats" id="stats"></section>
+<section class="card"><h2>Import firm dataset</h2><div class="bar" style="padding:0;border:0;margin:0"><input type="file" id="file" accept=".csv,.json,.jsonl,.ndjson"><input id="source" placeholder="Source name (optional)" value="user_upload"><button id="upload">Upload and queue</button></div><p class="muted">CSV, JSON array, JSON Lines. Large files are streamed in bounded batches. Processing is performed by workers.</p></section>
+<section class="bar"><button data-mode="start">Start</button><button data-mode="pause" class="secondary">Pause</button><button data-mode="resume">Resume</button><button data-mode="stop" class="danger">Stop</button><button id="retry" class="secondary">Retry failed jobs</button><a href="/api/export.csv" id="export" style="margin-left:auto">Export unsuppressed CSV</a></section>
+<div class="grid">
+<section class="card"><h2>Domain candidates · manual review</h2><div class="scroll"><table><thead><tr><th>Firm / candidate</th><th>Score</th><th>Evidence</th><th>Actions</th></tr></thead><tbody id="candidates"></tbody></table></div></section>
+<section class="card"><h2>Recent processing errors</h2><div class="scroll"><table><thead><tr><th>Domain / operation</th><th>Error</th></tr></thead><tbody id="errors"></tbody></table></div></section>
+</div>
+<section class="card"><h2>Discovered professional business emails</h2><div class="bar" style="padding:0;border:0"><input id="emailFilter" placeholder="Filter email"><button id="filterEmails">Search</button></div><div class="scroll"><table><thead><tr><th>Email</th><th>Firm</th><th>Domain</th><th>Category</th><th>Syntax / MX</th><th>Source</th></tr></thead><tbody id="emails"></tbody></table></div></section>
+<section class="card"><h2>Worker heartbeats</h2><div class="scroll"><table><thead><tr><th>Worker</th><th>Host</th><th>Last seen</th><th>Job</th></tr></thead><tbody id="workers"></tbody></table></div></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);let token=localStorage.getItem("adminToken")||"";$("token").value=token;
+function say(s){$("message").textContent=s;setTimeout(()=>$("message").textContent="",5000)}
+async function api(url,opts={}){opts.headers={...(opts.headers||{}),"X-Admin-Token":$("token").value};let r=await fetch(url,opts);if(!r.ok)throw Error((await r.text()).slice(0,400));return r.headers.get("content-type")?.includes("json")?r.json():r.text()}
+$("save").onclick=()=>{token=$("token").value;localStorage.setItem("adminToken",token);say("Token saved in this browser")};
+$("refresh").onclick=refresh;
+async function refresh(){try{let s=await api("/api/stats");$("stats").innerHTML=Object.entries({Firms:s.firms,Domains:s.domains,"Verified domains":s.verified_domains,"Pending review":s.pending_candidates,Emails:s.emails,Observations:s.observations,"Failed jobs":s.failed_jobs,"Pipeline":s.pipeline_mode}).map(([k,v])=>'<div class="stat"><small>'+k+'</small><strong>'+v+'</strong></div>').join("");
+let c=await api("/api/domain-candidates");$("candidates").innerHTML=c.map(x=>'<tr><td><b>'+esc(x.firm)+'</b><br><a target="_blank" rel="noopener" href="'+esc(x.url)+'">'+esc(x.url)+'</a></td><td>'+x.score+'</td><td>'+esc(JSON.stringify(x.evidence))+'</td><td><button onclick="review('+x.id+',\'accept\')">Accept</button> <button class="secondary" onclick="review('+x.id+',\'reject\')">Reject</button></td></tr>').join("")||'<tr><td colspan="4" class="muted">No candidates awaiting review</td></tr>';
+let e=await api("/api/errors");$("errors").innerHTML=e.map(x=>'<tr><td>'+esc(x.domain||"—")+'<br>'+esc(x.operation)+'</td><td>'+esc(x.category+": "+x.message)+'</td></tr>').join("")||'<tr><td colspan="2">No errors recorded</td></tr>';
+let w=await api("/api/workers");$("workers").innerHTML=w.map(x=>'<tr><td>'+esc(x.worker_id)+'</td><td>'+esc(x.hostname||"")+'</td><td>'+esc(x.last_seen_at)+'</td><td>'+esc(x.job_id??"idle")+'</td></tr>').join("");
+await loadEmails();say("Dashboard refreshed");}catch(e){say(e.message)}}
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+window.review=async(id,decision)=>{try{await api('/api/domain-candidates/'+id+'/review?decision='+decision,{method:'POST'});await refresh()}catch(e){say(e.message)}};
+async function loadEmails(){try{let rows=await api('/api/emails?q='+encodeURIComponent($("emailFilter").value));$("emails").innerHTML=rows.map(x=>'<tr><td>'+esc(x.email)+'</td><td>'+esc(x.firm)+'<br>'+esc(x.city||"")+', '+esc(x.state||"")+'</td><td><a target="_blank" rel="noopener" href="'+esc(x.website)+'">'+esc(x.domain)+'</a></td><td>'+esc(x.category)+'</td><td>'+esc(x.syntax_status)+' / '+esc(x.mx_status)+'</td><td><a target="_blank" rel="noopener" href="'+esc(x.source_url)+'">Source page</a></td></tr>').join("")||'<tr><td colspan="6">No matching emails</td></tr>'}catch(e){say(e.message)}}
+$("filterEmails").onclick=loadEmails;
+$("upload").onclick=async()=>{let f=$("file").files[0];if(!f)return say("Choose a file first");let d=new FormData();d.append("file",f);d.append("source_name",$("source").value);try{let r=await api("/api/imports",{method:"POST",body:d});say("Import queued: "+r.id);$("file").value="";refresh()}catch(e){say(e.message)}};
+document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=async()=>{try{let r=await api("/api/pipeline/"+b.dataset.mode,{method:"POST"});say("Pipeline: "+r.mode);refresh()}catch(e){say(e.message)}});
+$("retry").onclick=async()=>{try{let r=await api("/api/jobs/retry-failed",{method:"POST"});say("Requeued "+r.retried+" failed jobs");refresh()}catch(e){say(e.message)}};
+refresh();
+</script>
+</body></html>

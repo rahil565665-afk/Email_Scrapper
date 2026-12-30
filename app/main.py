@@ -1,0 +1,196 @@
+import csv, io, json, logging, os, uuid
+from pathlib import Path
+from typing import Annotated
+from fastapi import FastAPI, Depends, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+from app.config import settings
+from app.db import get_db
+from app.ingestion import create_import
+from app.jobs import pipeline_mode, set_pipeline_mode, retry_failed_jobs
+from app.models import (Firm, Domain, DomainCandidate, CrawlJob, Email, EmailObservation,
+                        SuppressionEntry, SourceImport, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
+from app.normalize import normalize_url, registrable_domain
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
+log=logging.getLogger("email_scrapper.api")
+app=FastAPI(title="Law Firm Email Discovery",version="0.1.0")
+IMPORT_DIR=Path(settings.import_dir); IMPORT_DIR.mkdir(parents=True,exist_ok=True)
+
+def require_admin(token: Annotated[str|None,Header(alias="X-Admin-Token")]=None):
+    if not settings.admin_api_token:
+        if settings.environment=="production": raise HTTPException(503,"ADMIN_API_TOKEN must be configured")
+        return True
+    if token!=settings.admin_api_token: raise HTTPException(401,"Invalid admin token")
+    return True
+
+class DomainAssignment(BaseModel):
+    website_url:str
+    approve:bool=True
+class SuppressionRequest(BaseModel):
+    email:str
+    reason:str=Field(default="operator request",max_length=500)
+
+@app.get("/health")
+def health(db:Session=Depends(get_db)):
+    db.execute(select(1))
+    return {"status":"ok","database":"ok"}
+
+@app.get("/")
+def dashboard():
+    path=Path(__file__).resolve().parent.parent/"dashboard"/"index.html"
+    return FileResponse(path)
+
+@app.post("/api/imports",dependencies=[Depends(require_admin)])
+async def upload_import(file:UploadFile=File(...),source_name:str=Form("user_upload"),db:Session=Depends(get_db)):
+    suffix=Path(file.filename or "").suffix.lower()
+    fmt="csv" if suffix==".csv" else "json" if suffix in {".json",".jsonl",".ndjson"} else None
+    if not fmt: raise HTTPException(400,"Upload a .csv, .json, .jsonl or .ndjson file")
+    target=IMPORT_DIR/f"{uuid.uuid4().hex}{suffix}"
+    size=0
+    try:
+        with target.open("wb") as out:
+            while chunk:=await file.read(1024*1024):
+                size+=len(chunk)
+                if size>settings.max_import_bytes: raise HTTPException(413,"Import file exceeds configured size limit")
+                out.write(chunk)
+        if not size: raise HTTPException(400,"Import file is empty")
+        row=create_import(db,file.filename or target.name,fmt,source_name,target.as_posix())
+        db.add(AuditEvent(event_type="import_uploaded",entity_id=str(row.id),details={"filename":file.filename,"bytes":size}))
+        db.commit()
+        return {"id":row.id,"filename":row.file_name,"status":row.status,"bytes":size}
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+
+@app.get("/api/stats",dependencies=[Depends(require_admin)])
+def stats(db:Session=Depends(get_db)):
+    count=lambda model: db.scalar(select(func.count()).select_from(model)) or 0
+    grouped=dict(db.execute(select(CrawlJob.status,func.count()).group_by(CrawlJob.status)).all())
+    return {
+        "source_imports":count(SourceImport),"firms":count(Firm),"domains":count(Domain),
+        "verified_domains":db.scalar(select(func.count()).select_from(Domain).where(Domain.verification_status=="verified")) or 0,
+        "pending_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="pending")) or 0,
+        "crawled_domains":db.scalar(select(func.count(func.distinct(Domain.id))).join(CrawlJob, CrawlJob.domain_id==Domain.id).where(CrawlJob.status=="completed",CrawlJob.job_type=="crawl")) or 0,
+        "emails":count(Email),"observations":count(EmailObservation),"suppressed":count(SuppressionEntry),
+        "jobs":grouped,"failed_jobs":grouped.get("failed",0),"pipeline_mode":pipeline_mode(db)
+    }
+
+@app.post("/api/pipeline/{action}",dependencies=[Depends(require_admin)])
+def pipeline(action:str,db:Session=Depends(get_db)):
+    modes={"start":"running","resume":"running","pause":"paused","stop":"stopped"}
+    if action not in modes: raise HTTPException(404,"Unknown pipeline action")
+    set_pipeline_mode(db,modes[action])
+    db.add(AuditEvent(event_type=f"pipeline_{action}",details={})); db.commit()
+    return {"mode":modes[action]}
+
+@app.post("/api/jobs/retry-failed",dependencies=[Depends(require_admin)])
+def retry_jobs(db:Session=Depends(get_db)):
+    return {"retried":retry_failed_jobs(db)}
+
+@app.get("/api/firms",dependencies=[Depends(require_admin)])
+def firms(q:str="",state:str|None=None,limit:int=100,offset:int=0,db:Session=Depends(get_db)):
+    limit=max(1,min(limit,500))
+    stmt=select(Firm)
+    if q: stmt=stmt.where(Firm.name.ilike(f"%{q[:100]}%"))
+    if state: stmt=stmt.where(Firm.state==state.upper())
+    rows=db.scalars(stmt.order_by(Firm.name).offset(max(offset,0)).limit(limit)).all()
+    return [{"id":x.id,"name":x.name,"city":x.city,"state":x.state,"phone":x.phone,"website":x.website_url} for x in rows]
+
+@app.get("/api/domain-candidates",dependencies=[Depends(require_admin)])
+def domain_candidates(status:str="pending",limit:int=200,db:Session=Depends(get_db)):
+    rows=db.execute(select(DomainCandidate,Firm.name).join(Firm,Firm.id==DomainCandidate.firm_id)
+                    .where(DomainCandidate.review_status==status).order_by(DomainCandidate.confidence_score.desc()).limit(min(limit,500))).all()
+    return [{"id":c.id,"firm_id":c.firm_id,"firm":name,"url":c.candidate_url,"source":c.source,
+             "score":c.confidence_score,"evidence":c.evidence,"status":c.review_status} for c,name in rows]
+
+@app.post("/api/firms/{firm_id}/domain",dependencies=[Depends(require_admin)])
+def assign_domain(firm_id:int,payload:DomainAssignment,db:Session=Depends(get_db)):
+    firm=db.get(Firm,firm_id)
+    if not firm: raise HTTPException(404,"Firm not found")
+    url=normalize_url(payload.website_url)
+    if not url: raise HTTPException(400,"Enter a valid http(s) URL")
+    domain_name=registrable_domain(url)
+    if not payload.approve: return {"accepted":False}
+    row=db.scalar(select(Domain).where(Domain.firm_id==firm_id,Domain.registrable_domain==domain_name))
+    if not row:
+        row=Domain(firm_id=firm_id,domain=domain_name,registrable_domain=domain_name,website_url=url,
+                   discovery_source="manual",confidence_score=100,verification_status="verified",
+                   verification_evidence={"manual_review":True})
+        db.add(row); db.flush()
+        from app.ingestion import enqueue
+        enqueue(db,f"crawl:{row.id}","crawl",firm_id=firm.id,domain_id=row.id,priority=100)
+    db.add(AuditEvent(event_type="domain_manually_assigned",entity_id=str(firm_id),details={"domain":domain_name}))
+    db.commit()
+    return {"accepted":True,"domain":domain_name}
+
+@app.post("/api/domain-candidates/{candidate_id}/review",dependencies=[Depends(require_admin)])
+def review_candidate(candidate_id:int,decision:str,db:Session=Depends(get_db)):
+    row=db.get(DomainCandidate,candidate_id)
+    if not row: raise HTTPException(404,"Candidate not found")
+    if decision not in {"accept","reject"}: raise HTTPException(400,"decision must be accept or reject")
+    row.review_status="accepted" if decision=="accept" else "rejected"; row.reviewed_at=utcnow()
+    if decision=="accept":
+        firm=db.get(Firm,row.firm_id); url=normalize_url(row.candidate_url); dn=registrable_domain(url)
+        domain=Domain(firm_id=firm.id,domain=dn,registrable_domain=dn,website_url=url,discovery_source=row.source,
+                      confidence_score=row.confidence_score,verification_status="verified",verification_evidence=row.evidence)
+        db.add(domain); db.flush()
+        from app.ingestion import enqueue
+        enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
+    db.commit(); return {"status":row.review_status}
+
+@app.get("/api/emails",dependencies=[Depends(require_admin)])
+def emails(q:str="",state:str|None=None,limit:int=100,offset:int=0,db:Session=Depends(get_db)):
+    stmt=select(Email,EmailObservation,Firm,Domain).join(EmailObservation,EmailObservation.email_id==Email.id).join(Firm,Firm.id==EmailObservation.firm_id).join(Domain,Domain.id==EmailObservation.domain_id)
+    stmt=stmt.where(~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)))
+    if q: stmt=stmt.where(Email.normalized_email.ilike(f"%{q[:100]}%"))
+    if state: stmt=stmt.where(Firm.state==state.upper())
+    rows=db.execute(stmt.order_by(Email.normalized_email).offset(max(offset,0)).limit(min(max(limit,1),500))).all()
+    return [{"email":e.normalized_email,"firm":f.name,"website":d.website_url,"domain":d.registrable_domain,
+             "city":f.city,"state":f.state,"phone":f.phone,"category":o.email_category,
+             "syntax_status":e.syntax_status,"mx_status":e.mx_status,"source_url":o.source_url,
+             "extraction_date":o.first_seen.isoformat(),"confidence":o.confidence_score} for e,o,f,d in rows]
+
+@app.get("/api/export.csv",dependencies=[Depends(require_admin)])
+def export_csv(state:str|None=None,db:Session=Depends(get_db)):
+    def rows():
+        yield ["firm_name","email","website","domain","city","state","phone","email_category","syntax_status","mx_status","source_url","extraction_date","confidence_score"]
+        stmt=select(Email,EmailObservation,Firm,Domain).join(EmailObservation,EmailObservation.email_id==Email.id).join(Firm,Firm.id==EmailObservation.firm_id).join(Domain,Domain.id==EmailObservation.domain_id)
+        stmt=stmt.where(~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)))
+        if state: stmt=stmt.where(Firm.state==state.upper())
+        for e,o,f,d in db.execute(stmt.execution_options(stream_results=True).yield_per(1000)):
+            yield [f.name,e.normalized_email,d.website_url,d.registrable_domain,f.city,f.state,f.phone,o.email_category,e.syntax_status,e.mx_status,o.source_url,o.first_seen.isoformat(),o.confidence_score]
+    def stream():
+        buf=io.StringIO(); writer=csv.writer(buf)
+        for row in rows():
+            writer.writerow(row); yield buf.getvalue(); buf.seek(0); buf.truncate(0)
+    return StreamingResponse(stream(),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=law_firm_emails.csv"})
+
+@app.post("/api/suppressions",dependencies=[Depends(require_admin)])
+def suppress(payload:SuppressionRequest,db:Session=Depends(get_db)):
+    email=payload.email.strip().casefold()
+    if "@" not in email: raise HTTPException(400,"Enter an email address")
+    old=db.scalar(select(SuppressionEntry).where(SuppressionEntry.normalized_email==email))
+    if not old: db.add(SuppressionEntry(normalized_email=email,reason=payload.reason))
+    db.add(AuditEvent(event_type="email_suppressed",entity_id=email,details={"reason":payload.reason})); db.commit()
+    return {"suppressed":email}
+
+@app.get("/api/workers",dependencies=[Depends(require_admin)])
+def workers(db:Session=Depends(get_db)):
+    return [{"worker_id":w.worker_id,"last_seen_at":w.last_seen_at.isoformat(),"job_id":w.current_job_id,"hostname":w.hostname}
+            for w in db.scalars(select(WorkerHeartbeat).order_by(WorkerHeartbeat.last_seen_at.desc()).limit(200)).all()]
+
+@app.get("/api/errors",dependencies=[Depends(require_admin)])
+def errors(limit:int=100,db:Session=Depends(get_db)):
+    return [{"timestamp":e.timestamp.isoformat(),"job_id":e.job_id,"firm_id":e.firm_id,"domain":e.domain,
+             "operation":e.operation,"category":e.error_category,"message":e.error_message,"retry_count":e.retry_count}
+            for e in db.scalars(select(ErrorLog).order_by(ErrorLog.timestamp.desc()).limit(min(limit,500))).all()]
+
+@app.delete("/api/firms/{firm_id}",dependencies=[Depends(require_admin)])
+def delete_firm(firm_id:int,db:Session=Depends(get_db)):
+    firm=db.get(Firm,firm_id)
+    if not firm: raise HTTPException(404,"Firm not found")
+    db.add(AuditEvent(event_type="firm_deleted",entity_id=str(firm_id),details={"name":firm.name}))
+    db.delete(firm); db.commit(); return {"deleted":firm_id}
