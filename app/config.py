@@ -1,5 +1,8 @@
+import os
 from functools import lru_cache
+from urllib.parse import unquote, urlsplit
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,6 +43,37 @@ class Settings(BaseSettings):
     domain_search_api_key: str = ""
     common_crawl_index_url: str = ""
     common_crawl_max_urls: int = 100
+
+    @model_validator(mode="after")
+    def validate_local_production_stack(self):
+        # Vercel is supported for the password-protected control plane only.
+        # Its environment is intentionally not required to have local Docker
+        # storage or a long-running worker.
+        is_vercel = os.getenv("VERCEL", "").strip() == "1" or bool(os.getenv("VERCEL_URL"))
+        if self.environment.casefold() == "production" and not is_vercel:
+            if len(self.admin_api_token) < 32:
+                raise ValueError("ADMIN_API_TOKEN must contain at least 32 characters in production.")
+            if len(self.dashboard_password) < 12 or "replace-with" in self.dashboard_password.casefold():
+                raise ValueError("Set a unique DASHBOARD_PASSWORD of at least 12 characters in .env.")
+            if len(self.dashboard_session_secret) < 32:
+                raise ValueError("DASHBOARD_SESSION_SECRET must contain at least 32 characters in production.")
+            database = urlsplit(self.database_url.strip())
+            if (
+                database.scheme not in {"postgres", "postgresql", "postgresql+psycopg"}
+                or not database.hostname
+                or not database.username
+                or not database.path.strip("/")
+                or not database.password
+                or len(unquote(database.password)) < 16
+            ):
+                raise ValueError(
+                    "DATABASE_URL must point to PostgreSQL and use a password of at least 16 characters."
+                )
+            if not self.import_storage_shared:
+                raise ValueError(
+                    "IMPORT_STORAGE_SHARED must be true when running the local production API/worker stack."
+                )
+        return self
 
 
 @lru_cache
