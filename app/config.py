@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     dashboard_session_seconds: int = 28800
     database_url: str = "postgresql+psycopg://scraper:scraper@localhost:5432/scraper"
     import_dir: str = "./data/imports"
+    # True only when the API and crawler workers mount the same persistent directory.
+    import_storage_shared: bool = False
 
     worker_poll_seconds: float = 2.0
     worker_lease_seconds: int = 300

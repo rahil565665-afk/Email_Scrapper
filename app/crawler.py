@@ -1,4 +1,4 @@
-import logging, re, time, urllib.robotparser, xml.etree.ElementTree as ET
+import ipaddress, logging, re, socket, time, urllib.robotparser, xml.etree.ElementTree as ET
 from types import SimpleNamespace
 from datetime import timedelta
 from urllib.parse import urljoin, urlparse, urldefrag
@@ -20,6 +20,42 @@ class CrawlError(RuntimeError):
 def _same_site(url,domain):
     host=(urlparse(url).hostname or "").lower().rstrip(".")
     return host==domain or host.endswith("."+domain)
+
+def _assert_safe_request_target(request: httpx.Request, base_domain: str) -> None:
+    """Reject redirects or DNS targets that could reach non-public/internal networks."""
+    url = request.url
+    host = (url.host or "").lower().rstrip(".")
+    if url.scheme not in {"http", "https"} or not host:
+        raise CrawlError("Blocked non-HTTP or hostless crawl target", False, category="unsafe_target")
+    if url.username or url.password:
+        raise CrawlError("Blocked URL containing credentials", False, category="unsafe_target")
+    if url.port not in {None, 80, 443}:
+        raise CrawlError("Blocked non-standard crawl port", False, category="unsafe_target")
+    if not (host == base_domain or host.endswith("." + base_domain)):
+        raise CrawlError("Blocked redirect outside the verified firm domain", False, category="cross_domain_redirect")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise CrawlError("Blocked IP-literal crawl target", False, category="unsafe_target")
+
+    port = url.port or (443 if url.scheme == "https" else 80)
+    try:
+        resolved = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise CrawlError(f"Could not resolve crawl host: {exc}", True, category="dns_resolution") from exc
+    addresses = {ipaddress.ip_address(item[4][0]) for item in resolved}
+    if not addresses or any(not address.is_global for address in addresses):
+        raise CrawlError("Blocked host resolving to a non-public IP address", False, category="unsafe_target")
+
+
+def _request_target_guard(base_domain: str):
+    def guard(request: httpx.Request) -> None:
+        # HTTPX request hooks run for redirected requests too, so every hop is
+        # checked before it is sent rather than checking only the final response.
+        _assert_safe_request_target(request, base_domain)
+    return guard
 
 def _clean_url(url):
     url,_=urldefrag(url)
@@ -110,7 +146,7 @@ def crawl_verified_domain(db,domain):
     base=domain.registrable_domain
     headers={"User-Agent":settings.crawl_user_agent,"Accept":"text/html,application/xhtml+xml"}
     timeout=httpx.Timeout(settings.crawl_timeout_seconds)
-    with httpx.Client(headers=headers,timeout=timeout,follow_redirects=True,max_redirects=settings.crawl_max_redirects) as client:
+    with httpx.Client(headers=headers,timeout=timeout,follow_redirects=True,max_redirects=settings.crawl_max_redirects,trust_env=False,event_hooks={"request":[_request_target_guard(base)]}) as client:
         robots=_robots(client,root)
         start=_clean_url(root)
         if not start or not robots.can_fetch(settings.crawl_user_agent,start):

@@ -1,8 +1,9 @@
 import csv, hashlib, hmac, io, json, logging, os, time, uuid
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated
 from fastapi import FastAPI, Depends, File, Form, Header, HTTPException, UploadFile, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -83,15 +84,103 @@ class SuppressionRequest(BaseModel):
     email:str
     reason:str=Field(default="operator request",max_length=500)
 
+def _is_serverless_runtime() -> bool:
+    # Vercel Functions have ephemeral local filesystems and do not run the
+    # repository's long-lived worker container.
+    return os.getenv("VERCEL", "").strip() == "1" or bool(os.getenv("VERCEL_URL"))
+
+
+def _shared_import_storage_available() -> bool:
+    if _is_serverless_runtime() or not settings.import_storage_shared:
+        return False
+    try:
+        return IMPORT_DIR.is_dir() and os.access(IMPORT_DIR, os.W_OK)
+    except OSError:
+        return False
+
+
+def _runtime_readiness(db: Session) -> dict:
+    database_connected = False
+    database_engine = "unavailable"
+    worker_connected = False
+    try:
+        database_engine = db.get_bind().dialect.name
+        db.execute(select(1))
+        database_connected = True
+    except Exception:
+        db.rollback()
+
+    if database_connected:
+        try:
+            heartbeat_cutoff = utcnow() - timedelta(seconds=120)
+            worker_connected = db.scalar(
+                select(WorkerHeartbeat.worker_id)
+                .where(WorkerHeartbeat.last_seen_at >= heartbeat_cutoff)
+                .order_by(WorkerHeartbeat.last_seen_at.desc())
+                .limit(1)
+            ) is not None
+        except Exception:
+            db.rollback()
+            worker_connected = False
+
+    database_configured = database_connected and database_engine == "postgresql"
+    storage_configured = _shared_import_storage_available()
+    imports_supported = database_configured and storage_configured and worker_connected
+    return {
+        "database_connected": database_connected,
+        "database_engine": database_engine,
+        "database_configured": database_configured,
+        "storage_configured": storage_configured,
+        "worker_connected": worker_connected,
+        "imports_supported": imports_supported,
+        "serverless": _is_serverless_runtime(),
+    }
+
+
 @app.get("/health")
 def health(db:Session=Depends(get_db)):
-    db.execute(select(1))
-    return {"status":"ok","database":"ok","execution":"serverless-compatible-api"}
+    readiness = _runtime_readiness(db)
+    healthy = (
+        readiness["database_connected"]
+        and readiness["database_configured"]
+        and readiness["storage_configured"]
+    )
+    payload = {
+        "status": "ok" if healthy else "degraded",
+        "database": "ok" if readiness["database_connected"] else "unavailable",
+        "database_engine": readiness["database_engine"],
+        "persistent_database": readiness["database_configured"],
+        "shared_import_storage": readiness["storage_configured"],
+        "worker_connected": readiness["worker_connected"],
+    }
+    return JSONResponse(payload, status_code=200 if healthy else 503)
+
 
 @app.get("/api/system/status")
-def system_status():
-    return {"api":"online","database_configured":bool(settings.database_url and "localhost" not in settings.database_url),
-            "worker_mode":"external-worker-required","imports_supported":False,"environment":settings.environment}
+def system_status(db:Session=Depends(get_db)):
+    readiness = _runtime_readiness(db)
+    return {
+        "api": "online",
+        **readiness,
+        "worker_mode": "serverless-dashboard-only" if readiness["serverless"] else "docker-compose",
+        "environment": settings.environment,
+    }
+
+
+def _require_import_pipeline(db: Session) -> None:
+    readiness = _runtime_readiness(db)
+    missing = []
+    if not readiness["database_configured"]:
+        missing.append("a reachable persistent PostgreSQL database")
+    if not readiness["storage_configured"]:
+        missing.append("shared persistent import storage mounted by both API and workers")
+    if not readiness["worker_connected"]:
+        missing.append("at least one live crawler worker heartbeat")
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail="Import processing is unavailable: configure " + "; ".join(missing) + ".",
+        )
 
 @app.get("/")
 def dashboard():
@@ -100,6 +189,7 @@ def dashboard():
 
 @app.post("/api/imports",dependencies=[Depends(require_admin)])
 async def upload_import(file:UploadFile=File(...),source_name:str=Form("user_upload"),db:Session=Depends(get_db)):
+    _require_import_pipeline(db)
     suffix=Path(file.filename or "").suffix.lower()
     fmt="csv" if suffix==".csv" else "json" if suffix in {".json",".jsonl",".ndjson"} else None
     if not fmt: raise HTTPException(400,"Upload a .csv, .json, .jsonl or .ndjson file")

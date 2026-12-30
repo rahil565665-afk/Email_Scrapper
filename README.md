@@ -2,7 +2,9 @@
 
 A self-hostable pipeline for importing US law-firm records, discovering official websites, responsibly crawling verified websites, extracting publicly published professional business email addresses, checking syntax/DNS/MX, and exporting source-backed results.
 
-Designed for 100,000+ records with streaming imports, indexed PostgreSQL lookups, bounded batches, durable jobs, lease recovery, and horizontally scalable workers. Throughput depends on the target database and hardware; the system does not assume every firm publishes an email address.
+The supported full-processing deployment is **Docker Compose on a local computer or Linux VPS**. It runs the API/dashboard, PostgreSQL, shared persistent import storage, and long-running crawler workers together. Vercel can build the dashboard/API function, but it is not the full processing deployment: serverless functions do not share the Docker import volume or run the continuous worker.
+
+Designed to process 100,000+ firm records with streaming imports, indexed PostgreSQL lookups, bounded batches, durable jobs, lease recovery, and horizontally scalable workers. This is a capacity target, not a promise of 100,000 discovered emails. Actual results depend on source coverage, website availability, and published contact information.
 
 ## Features
 
@@ -11,50 +13,168 @@ Designed for 100,000+ records with streaming imports, indexed PostgreSQL lookups
 - Explicit websites plus optional OpenStreetMap and administrator-configured search discovery.
 - Confidence scoring and manual review for uncertain domain candidates.
 - PostgreSQL `FOR UPDATE SKIP LOCKED` queue, leases, heartbeats, retries, pause/resume, and multiple workers.
+- Shared persistent file storage so API uploads remain readable by independent workers.
 - Robots-aware, rate-limited, resumable crawling of verified domains only.
 - Extraction from `mailto`, visible text, JSON-LD, and clearly-obfuscated public email text.
 - Syntax, DNS and MX assessment; no SMTP mailbox probing.
 - Dashboard, audit/error views, suppression list, firm deletion, and streaming CSV export.
+- SSRF guardrails for crawl requests and redirect hops, including blocking internal/non-public IP targets.
 
-## Docker Compose quick start
+## Production-style local deployment (Windows + Docker Desktop)
 
-1. Install Docker Engine and Docker Compose.
-2. Copy `.env.example` to `.env`.
-3. Set a long random `ADMIN_API_TOKEN`, a strong `POSTGRES_PASSWORD`, and a monitored contact in `CRAWL_USER_AGENT`.
-4. Start the API and two workers:
+### Prerequisites
 
-```bash
-docker compose up --build --scale worker=2 -d
+1. Windows 10/11 with WSL2 enabled.
+2. [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running with the WSL2 backend.
+3. At least 8 GB of available RAM; 16 GB is preferable when importing and crawling large datasets.
+4. An operator email address to put in the crawler User-Agent.
+
+### 1. Clone the repository
+
+Open PowerShell:
+
+```powershell
+git clone https://github.com/rahil565665-afk/Email_Scrapper.git
+cd Email_Scrapper
+Copy-Item .env.example .env
+notepad .env
 ```
 
-5. Open `http://localhost:8000`, enter the admin token, and upload a CSV or JSON file.
+### 2. Configure secrets
 
-Scale worker replicas without changing the schema:
+Generate three different random secrets. Run this command three times in PowerShell:
 
-```bash
-docker compose up --scale worker=4 -d
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-PostgreSQL is the durable queue and database. Workers share the import volume. `CRAWL_GLOBAL_CONCURRENCY` caps active crawl jobs; `CRAWL_REQUEST_DELAY_SECONDS` controls the minimum delay between requests to a domain.
+Put separate generated values into `.env`:
 
-## Local development
+- `ADMIN_API_TOKEN`: first generated value (for authenticated API/script access).
+- `DASHBOARD_SESSION_SECRET`: second generated value (signs the dashboard session cookie).
+- `POSTGRES_PASSWORD`: third generated value. Use the hex output as-is; it is URL-safe for the Compose database connection.
+- `DASHBOARD_PASSWORD`: choose a strong password you will use to sign in to the dashboard.
+- `CRAWL_USER_AGENT`: set a monitored contact address, for example `LawFirmResearchBot/1.0 (+mailto:you@yourdomain.com)`.
 
-Use Python 3.12+ and PostgreSQL for realistic concurrency tests. Install dependencies and configure `.env`:
+Do not commit `.env` or share these secrets. The Compose file requires a non-empty `POSTGRES_PASSWORD` and refuses to start with its old insecure fallback.
 
-```bash
+You can leave `IMPORT_DIR` as `/data/imports` and `IMPORT_STORAGE_SHARED=false` in the file: Docker Compose deliberately overrides the shared-storage flag to true for both the API and worker containers because they mount the same named volume. Do not set that flag to true for Vercel or for separate processes that do not share the same directory.
+
+### 3. Start the full stack
+
+Start with one worker to verify the installation and keep resource use modest:
+
+```powershell
+docker compose up --build --scale worker=1 -d
+docker compose ps
+```
+
+The stack contains:
+- `db`: PostgreSQL with the persistent `postgres-data` volume.
+- `api`: FastAPI and the protected dashboard.
+- `worker`: long-running import, domain-discovery, and crawler process.
+- `app-data`: shared persistent volume mounted at `/data` in both API and worker containers.
+
+The API applies Alembic migrations before it starts. The API port is bound to `127.0.0.1` only; PostgreSQL is not exposed to the network.
+
+Follow startup logs:
+
+```powershell
+docker compose logs -f api worker
+```
+
+Check the health endpoint:
+
+```powershell
+Invoke-RestMethod http://localhost:8000/health
+```
+
+A healthy response should report:
+- `status: ok`
+- `database: ok`
+- `persistent_database: true`
+- `shared_import_storage: true`
+
+The worker may take a few seconds to publish its first heartbeat. Check the dashboard or click **Refresh workers** after the container starts.
+
+### 4. Sign in and import data
+
+Open [http://localhost:8000](http://localhost:8000) and sign in with `DASHBOARD_PASSWORD` from `.env` (not `ADMIN_API_TOKEN`).
+
+Upload a CSV or JSON file. A useful CSV header is:
+
+```csv
+firm_name,attorney_name,bar_number,street_address,city,state,zip_code,phone_number,website,source_url
+```
+
+The importer also accepts common aliases such as `name`, `law_firm`, `address`, `phone`, and `website_url`.
+
+For best first-run results, provide the official `website` column when your source dataset has it. Rows without websites are queued for domain discovery. OpenStreetMap discovery is optional and disabled by default; enable `OSM_ENABLED=true` in `.env` only if you want to use its public Overpass service, and keep its use modest. The optional configured JSON search API adapter is available through `DOMAIN_SEARCH_API_URL` and `DOMAIN_SEARCH_API_KEY`. No search-engine result pages are scraped and no domains are guessed from firm names.
+
+The pipeline imports and normalizes rows, discovers candidate domains, pauses uncertain matches for review, crawls accepted domains, stores extracted addresses with the exact source page, and exposes results for filtering/export. An MX record means the domain publishes mail routing; it does not prove an individual mailbox exists or will accept a message.
+
+### 5. Operate the pipeline
+
+Use the dashboard to start, pause, resume, stop, retry failed jobs, review domain candidates, search results, and export unsuppressed contacts.
+
+Useful PowerShell commands:
+
+```powershell
+# Check running services
+docker compose ps
+
+# Follow the API and worker logs
+docker compose logs -f api worker
+
+# Restart only the API and workers after a .env change
+docker compose up -d --force-recreate api worker
+
+# Add a second worker after confirming the first worker is stable
+docker compose up -d --scale worker=2
+
+# Stop the application but KEEP database and uploaded files
+docker compose down
+```
+
+Do not use `docker compose down -v` for routine shutdowns or updates: `-v` deletes the PostgreSQL and import-storage volumes.
+
+### 6. Back up the database
+
+From PowerShell, create a database backup:
+
+```powershell
+docker compose exec -T db pg_dump -U scraper scraper | Set-Content -Encoding ascii .\law-firm-discovery-backup.sql
+```
+
+The database backup does not include uploaded source files. The named `app-data` volume also needs a separate backup if you need to preserve source uploads for resumable imports.
+
+### 7. Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Dashboard says PostgreSQL is not connected | `docker compose ps`, then `docker compose logs --tail=100 db api`. Confirm the database container is healthy. |
+| Shared import storage is unavailable | Confirm API and worker are both started by this Compose project and both mount `app-data:/data`. |
+| No live worker detected | Run `docker compose logs --tail=100 worker`; confirm at least one worker container is running. Click **Refresh workers** in the dashboard. |
+| Database migration failed | Read API logs. Fix the reported issue before importing; do not delete the database volume. |
+| Upload fails or is too large | Check `MAX_IMPORT_BYTES` in `.env` and available disk space. The application streams uploads in chunks. |
+| Domain discovery returns no candidates | Check whether websites are already present in the source CSV. OSM is disabled by default and its data coverage is incomplete. |
+
+## Local development without Docker
+
+For unit tests or code changes, use Python 3.12+ and a local PostgreSQL instance for realistic concurrency tests. SQLite is supported for unit tests only; it is not the production database.
+
+```powershell
 python -m venv .venv
-source .venv/bin/activate
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env
-alembic upgrade head
-uvicorn app.main:app --reload
+pytest -q
 ```
 
-In another terminal run `python -m app.worker`. SQLite is supported for local unit tests; PostgreSQL is required to verify `SKIP LOCKED` and advisory-lock behavior.
+For a full local production-style run, use Docker Compose above rather than starting only `uvicorn`: the API alone cannot process queued imports or crawls without PostgreSQL, the shared import volume, and a live worker.
 
 ## API and operations
 
-Management endpoints require `X-Admin-Token`; `/health` is public.
+Management endpoints require the dashboard session or `X-Admin-Token`; `/health` and `/api/system/status` are operational status endpoints.
 
 | Operation | Endpoint |
 |---|---|
@@ -69,21 +189,20 @@ Management endpoints require `X-Admin-Token`; `/health` is public.
 | Add suppression | `POST /api/suppressions` |
 | Workers and errors | `GET /api/workers`, `GET /api/errors` |
 
-Run `pytest -q`; lint with `ruff check .`; type-check with `mypy app`. See `ARCHITECTURE.md` for the data model and operational design.
-
 ## Provider boundaries and compliance
 
-CSV/JSON files are the primary bulk-source interface, including state-bar datasets whose licensing and commercial terms permit use. OpenStreetMap Overpass and a JSON-compatible search API adapter are optional and disabled by default. Search-engine result pages are not scraped. A configured Common Crawl collection index may enrich URLs for an already-verified domain; it does not identify firms or supply archived email content.
+CSV/JSON files are the primary bulk-source interface, including state-bar datasets whose licensing and commercial terms permit use. OpenStreetMap Overpass and a configured JSON search API adapter are optional and disabled by default. Common Crawl may enrich URLs for an already verified domain; it is not a primary firm directory and does not provide archived email content for this pipeline. Check source licensing and commercial terms before use.
 
-The crawler respects `robots.txt`, rate limits, source restrictions and HTTP retry headers. It does not bypass CAPTCHAs, authentication, paywalls, or IP restrictions, and does not rotate proxies. Only publicly displayed professional business contact data is collected. Public availability is not authorization for unrestricted marketing; review CAN-SPAM and other applicable requirements. Suppressed contacts are excluded from exports.
+The crawler respects `robots.txt`, rate limits, source restrictions and HTTP retry headers. It does not bypass CAPTCHAs, authentication, paywalls, or IP restrictions, and it does not rotate proxies. It checks crawl destinations and redirect hops against the verified firm domain and rejects hosts resolving to non-public IP ranges. Only publicly displayed professional business contact data is collected. Public availability is not blanket permission for marketing; review CAN-SPAM and other applicable requirements. Suppressed contacts are excluded from exports.
 
 ## Scale check
 
-Generate and benchmark a synthetic 100,000-row dataset on the intended PostgreSQL/VPS profile:
+Start with 500 real records, then 5,000, and only then benchmark the 100,000-record target. Generate a synthetic input file on Windows:
 
-```bash
-python scripts/generate_test_dataset.py --rows 100000 --output /tmp/law-firms-100k.csv
-IMPORT_BATCH_SIZE=500 python scripts/benchmark_import.py /tmp/law-firms-100k.csv
+```powershell
+python scripts/generate_test_dataset.py --rows 100000 --output "$env:TEMP\law-firms-100k.csv"
+$env:IMPORT_BATCH_SIZE = "500"
+python scripts/benchmark_import.py "$env:TEMP\law-firms-100k.csv"
 ```
 
-The benchmark reports throughput and process peak RSS. Complete this on the target profile and run the PostgreSQL concurrency/lease tests before production. A successful MX lookup does not prove an individual mailbox exists or accepts email.
+Run the benchmark against the intended machine and PostgreSQL profile. Increase worker count only after measuring memory, database load, throughput, and crawl-policy compliance. Processing time and email yield depend on actual inputs and website responses; 100,000 firms does not guarantee 100,000 emails.

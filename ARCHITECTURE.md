@@ -33,3 +33,20 @@ firms, attorneys, source_records, source_imports, domains, domain_candidates, cr
 User CSV/JSON and properly licensed state-bar exports are the primary bulk inputs. OpenStreetMap Overpass and configured JSON search endpoints are optional and disabled by default. COMMON_CRAWL_INDEX_URL is reserved for supplementary URL-index enrichment and must point to a specific current collection index; it is not a primary firm source or an archived email-content source. Commercial use of external datasets must be checked against the source licence and terms.
 
 Only publicly displayed professional business contact information is collected. Public display is not blanket permission for marketing. Review CAN-SPAM and other applicable requirements; suppression entries are always excluded from outreach exports. An MX record does not prove mailbox existence or deliverability.
+
+
+## Supported local production deployment
+
+The full data plane is deployed with Docker Compose. The API, PostgreSQL, and each crawler worker use the same Compose project. Both the API and worker mount the named `app-data` volume at `/data`; uploaded files are written to `/data/imports`, and the source-import row stores that shared path. PostgreSQL uses the separate persistent `postgres-data` volume.
+
+Compose sets `IMPORT_STORAGE_SHARED=true` only for services using the shared named volume. The API readiness endpoint verifies a live PostgreSQL connection, the PostgreSQL dialect, the shared-storage setting/directory, and a worker heartbeat newer than 120 seconds before it reports that imports are available. The upload endpoint independently enforces the same readiness contract, so callers cannot bypass the dashboard's disabled controls.
+
+The API health check deliberately does not require a worker heartbeat: the worker container depends on API health before it starts, so checking for a worker in that health check would create a startup deadlock. Worker availability is reported separately by `/api/system/status`.
+
+The Vercel deployment is dashboard/API-function hosting only. It is not a full processing deployment because function storage is ephemeral and the platform does not run the continuously polling Docker worker. The runtime status therefore never reports imports as available inside Vercel.
+
+The API port in Compose binds to loopback (`127.0.0.1`) by default. For a Linux VPS, put a TLS reverse proxy in front of that loopback listener; do not publish PostgreSQL or the worker service.
+
+## Crawl network safety
+
+Crawler HTTP requests disable ambient proxy configuration and install a request hook that validates every request/redirect before it is sent. Targets must remain on the verified registrable domain, use HTTP/HTTPS on standard web ports, and resolve only to globally routable IP addresses. This blocks direct access to loopback, RFC1918/private, link-local, reserved, and IP-literal destinations. DNS rebinding defenses are best-effort at request time; deploy behind an outbound firewall that also denies private/link-local address ranges for defense in depth.
