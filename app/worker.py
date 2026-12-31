@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.ingestion import process_import, enqueue
 from app.jobs import claim_next_job, complete_job, fail_job, renew_lease, write_heartbeat
-from app.models import Domain, DomainCandidate, Firm, utcnow
+from app.models import CrawlUrl, Domain, DomainCandidate, Firm, utcnow
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"),format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log=logging.getLogger("email_scrapper.worker")
 class LeaseKeeper(threading.Thread):
@@ -139,11 +139,39 @@ def process_job(db,job):
         from app.nys_source import auto_resolve_legacy_pending_candidates
 
         return auto_resolve_legacy_pending_candidates(db)
-    if job.job_type=="crawl":
-        domain=db.get(Domain,job.domain_id)
-        if not domain: raise ValueError("Crawl job references a missing domain")
-        seed_common_crawl_urls(db,domain)
-        return crawl_verified_domain(db,domain)
+    if job.job_type == "crawl":
+        domain = db.get(Domain, job.domain_id)
+        if not domain:
+            raise ValueError("Crawl job references a missing domain")
+
+        seed_common_crawl_urls(db, domain)
+        result = crawl_verified_domain(db, domain)
+
+        # A crawl run is deliberately bounded to crawl_max_pages. If eligible
+        # same-domain URLs remain in the durable URL queue after that batch,
+        # schedule another durable job rather than leaving the worker idle with
+        # URLs that can never be claimed. The current job ID makes each batch's
+        # continuation key unique and keeps retries/idempotency safe.
+        pending_url_id = db.scalar(
+            select(CrawlUrl.id)
+            .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "queued")
+            .limit(1)
+        )
+        if pending_url_id is not None:
+            continuation_key = f"crawl:{domain.id}:continuation:{job.id}"
+            enqueue(
+                db,
+                continuation_key,
+                "crawl",
+                firm_id=domain.firm_id,
+                domain_id=domain.id,
+                priority=80,
+            )
+            db.commit()
+            result = {**result, "continuation_queued": True}
+        else:
+            result = {**result, "continuation_queued": False}
+        return result
     raise ValueError(f"Unsupported job type: {job.job_type}")
 def run_once(worker_id=None):
     worker_id=worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
