@@ -531,19 +531,36 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
     source_import.error_message = None
     db.commit()
 
-    totals = {"osm_law_offices": 0, "matched": 0, "domains_accepted": 0, "review_candidates": 0}
+    totals = {
+        "osm_law_offices": 0,
+        "offices_with_website": 0,
+        "offices_without_website": 0,
+        "offices_with_email_tag": 0,
+        "offices_without_firm_match": 0,
+        "matched": 0,
+        "domains_accepted": 0,
+        "domains_already_present": 0,
+        "review_candidates": 0,
+    }
     since_commit = 0
 
     def process_office(office: dict[str, Any]) -> None:
         nonlocal since_commit
+        if office.get("email"):
+            # Count OSM email tags for diagnostics. Website crawling remains the
+            # persisted email source; OSM-only email tags are not yet exported.
+            totals["offices_with_email_tag"] += 1
         if normalize_state(office.get("state") or "NY") != "NY":
             return
         website = normalize_url(office.get("website"))
         if not website:
+            totals["offices_without_website"] += 1
             return
+        totals["offices_with_website"] += 1
         office["website"] = website
         matches = _rank_firm_matches(office, by_name, by_city)
         if not matches:
+            totals["offices_without_firm_match"] += 1
             return
         totals["matched"] += 1
         for match in matches:
@@ -552,6 +569,8 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
                 totals["domains_accepted"] += 1
             elif outcome == "review":
                 totals["review_candidates"] += 1
+            elif outcome == "existing":
+                totals["domains_already_present"] += 1
         since_commit += 1
         if since_commit >= 50:
             db.commit()
