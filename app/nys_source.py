@@ -416,12 +416,6 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
     source_import.error_message = None
     db.commit()
 
-    by_name, by_city = _load_ny_firm_index(db)
-    if not by_name:
-        source_import.status = "completed"
-        db.commit()
-        return {"osm_law_offices": 0, "matched": 0, "domains_accepted": 0, "review_candidates": 0}
-
     totals = {"osm_law_offices": 0, "matched": 0, "domains_accepted": 0, "review_candidates": 0}
     since_commit = 0
 
@@ -449,6 +443,11 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
             since_commit = 0
 
     try:
+        by_name, by_city = _load_ny_firm_index(db)
+        if not by_name:
+            source_import.status = "completed"
+            db.commit()
+            return totals
         if not pbf_path.exists():
             download_nys_osm_pbf(pbf_path)
         totals["osm_law_offices"] = scan_osm_law_offices(pbf_path, process_office)
