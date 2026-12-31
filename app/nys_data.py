@@ -19,10 +19,20 @@ NYS_OSM_PBF_URL = "https://download.geofabrik.de/north-america/us/new-york-lates
 NYS_OSM_ATTRIBUTION_URL = "https://www.openstreetmap.org/copyright"
 NYS_GEOFABRIK_PAGE = "https://download.geofabrik.de/north-america/us/new-york.html"
 
+NYS_REQUIRED_IMPORT_COLUMNS = frozenset(
+    {"registration_number", "first_name", "last_name", "company_name", "city", "state"}
+)
+
 
 def normalized_column_name(value: object) -> str:
     """Normalize CSV labels such as 'Company Name' and 'company_name' identically."""
     return re.sub(r"[^a-z0-9]+", "_", str(value).strip().lstrip("\ufeff").casefold()).strip("_")
+
+
+def is_nys_registration_header(columns: list[str] | tuple[str, ...]) -> bool:
+    """Detect the official NYS attorney registration CSV from its stable API fields."""
+    normalized = {normalized_column_name(column) for column in columns}
+    return NYS_REQUIRED_IMPORT_COLUMNS.issubset(normalized)
 
 
 def canonicalize_nys_record(raw: dict[str, Any]) -> dict[str, Any]:
