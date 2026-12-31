@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import logging
 import os
@@ -19,10 +18,8 @@ from app.discovery import score_domain_candidate
 from app.models import Domain, DomainCandidate, Firm, SourceImport
 from app.normalize import normalize_name, normalize_state, normalize_url, registrable_domain
 from app.nys_data import (
-    NYS_DATASET_LANDING_URL,
     NYS_OSM_ATTRIBUTION_URL,
     NYS_OSM_PBF_URL,
-    NYS_SOURCE_NAME,
     NYS_SODA_URL,
     extract_osm_law_office,
 )
