@@ -380,14 +380,32 @@ def review_candidate(candidate_id:int,decision:str,db:Session=Depends(get_db)):
     row=db.get(DomainCandidate,candidate_id)
     if not row: raise HTTPException(404,"Candidate not found")
     if decision not in {"accept","reject"}: raise HTTPException(400,"decision must be accept or reject")
-    row.review_status="accepted" if decision=="accept" else "rejected"; row.reviewed_at=utcnow()
-    if decision=="accept":
-        firm=db.get(Firm,row.firm_id); url=normalize_url(row.candidate_url); dn=registrable_domain(url)
-        domain=Domain(firm_id=firm.id,domain=dn,registrable_domain=dn,website_url=url,discovery_source=row.source,
-                      confidence_score=row.confidence_score,verification_status="verified",verification_evidence=row.evidence)
-        db.add(domain); db.flush()
+    if decision == "accept":
+        firm=db.get(Firm,row.firm_id)
+        url=normalize_url(row.candidate_url)
+        if not url: raise HTTPException(400,"Candidate does not contain a valid website URL")
+        dn=registrable_domain(url)
+        domain=db.scalar(select(Domain).where(
+            Domain.firm_id==firm.id,
+            Domain.registrable_domain==dn,
+        ))
+        if domain is None:
+            domain=Domain(firm_id=firm.id,domain=dn,registrable_domain=dn,website_url=url,
+                          discovery_source=row.source,confidence_score=row.confidence_score,
+                          verification_status="verified",verification_evidence=row.evidence)
+            db.add(domain); db.flush()
+        else:
+            # A stronger match may already have created this same domain while
+            # the older candidate remained in the manual-review queue.
+            domain.verification_status="verified"
+            domain.verification_evidence=row.evidence or domain.verification_evidence
+        row.review_status="accepted"
+        row.reviewed_at=utcnow()
         from app.ingestion import enqueue
         enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
+    else:
+        row.review_status="rejected"
+        row.reviewed_at=utcnow()
     db.commit(); return {"status":row.review_status}
 
 def _email_observation_statement():
