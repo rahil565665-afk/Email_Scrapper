@@ -115,6 +115,8 @@ The pipeline imports and normalizes rows, discovers candidate domains, pauses un
 
 ### Seed automatically from official New York public data (no CSV upload needed)
 
+The generic CSV uploader also recognizes an uploaded official NYS Attorney Registrations export by its required header fields. When detected, it automatically uses the NYS office-level grouping and queues the same OpenStreetMap enrichment step. You can therefore either use the one-click collector above or upload a downloaded official NYS CSV; do not rename the column headers. The dashboard confirms when this format is detected.
+
 The dashboard has a **Collect public New York law-office data** button. This is the first-party source workflow for starting with an empty database:
 
 1. The worker downloads the official **NYS Attorney Registrations** dataset (dataset ID `eqw2-r5nb`) from the Socrata Open Data API in 50,000-row pages.
