@@ -129,6 +129,7 @@ The crawler (`app/crawler.py`) is intentionally bounded and conservative:
 - An HTTPX request hook validates each redirect/request target.
 - Only HTTP(S) is allowed; URL credentials, IP literals, non-standard ports, and DNS results containing non-public addresses are blocked.
 - It reads robots policy, follows permitted sitemap/page links, applies page/depth/response-size/request-time limits, and retries transient responses according to the configured policy.
+- Each crawl job handles at most `CRAWL_MAX_PAGES` pages (default 8). If eligible same-domain URLs remain queued after a batch, the worker automatically queues a uniquely keyed continuation job. This drains the URL queue in bounded batches without leaving the worker idle.
 - A missing `robots.txt` (ordinary 4xx such as 404) is treated as an empty rules file; 401/403 and transient server/rate-limit failures remain restricted or retryable as implemented.
 - Common Crawl is optional URL-index enrichment for an already verified domain. It is not a replacement firm directory and does not provide the crawler with archived email bodies.
 
