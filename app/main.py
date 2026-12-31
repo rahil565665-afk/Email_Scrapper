@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import get_db
 from app.ingestion import create_import, enqueue
-from app.nys_data import NYS_DATASET_LANDING_URL, NYS_OSM_PBF_URL, NYS_SOURCE_NAME
+from app.nys_data import (
+    NYS_DATASET_LANDING_URL,
+    NYS_OSM_PBF_URL,
+    NYS_SOURCE_NAME,
+    is_nys_registration_header,
+)
 from app.jobs import pipeline_mode, set_pipeline_mode, retry_failed_jobs
 from app.models import (Firm, Domain, DomainCandidate, CrawlJob, Email, EmailObservation,
                         SuppressionEntry, SourceImport, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
@@ -203,10 +208,32 @@ async def upload_import(file:UploadFile=File(...),source_name:str=Form("user_upl
                 if size>settings.max_import_bytes: raise HTTPException(413,"Import file exceeds configured size limit")
                 out.write(chunk)
         if not size: raise HTTPException(400,"Import file is empty")
-        row=create_import(db,file.filename or target.name,fmt,source_name,target.as_posix())
-        db.add(AuditEvent(event_type="import_uploaded",entity_id=str(row.id),details={"filename":file.filename,"bytes":size}))
+        detected_nys_source = False
+        if fmt == "csv":
+            with target.open("r", encoding="utf-8-sig", newline="") as source:
+                header = next(csv.reader(source), [])
+            detected_nys_source = is_nys_registration_header(header)
+        effective_source_name = NYS_SOURCE_NAME if detected_nys_source else source_name
+        row=create_import(db,file.filename or target.name,fmt,effective_source_name,target.as_posix())
+        db.add(AuditEvent(
+            event_type="import_uploaded",
+            entity_id=str(row.id),
+            details={
+                "filename": file.filename,
+                "bytes": size,
+                "source_name": effective_source_name,
+                "nys_format_detected": detected_nys_source,
+            },
+        ))
         db.commit()
-        return {"id":row.id,"filename":row.file_name,"status":row.status,"bytes":size}
+        return {
+            "id": row.id,
+            "filename": row.file_name,
+            "status": row.status,
+            "bytes": size,
+            "source_name": effective_source_name,
+            "nys_format_detected": detected_nys_source,
+        }
     except Exception:
         target.unlink(missing_ok=True)
         raise
@@ -363,13 +390,43 @@ def review_candidate(candidate_id:int,decision:str,db:Session=Depends(get_db)):
         enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
     db.commit(); return {"status":row.review_status}
 
+def _email_observation_statement():
+    """Return one source observation per firm/email pair, keeping the earliest evidence.
+
+    A public address can appear on several pages of the same firm's website. The
+    email table is globally deduplicated, but observations are page-specific; this
+    window query prevents duplicate rows in the UI and CSV without collapsing a
+    shared address that is genuinely associated with two different firms.
+    """
+    ranked_observations = (
+        select(
+            EmailObservation.id.label("observation_id"),
+            func.row_number()
+            .over(
+                partition_by=(EmailObservation.email_id, EmailObservation.firm_id),
+                order_by=(EmailObservation.first_seen.asc(), EmailObservation.id.asc()),
+            )
+            .label("observation_rank"),
+        )
+        .subquery()
+    )
+    return (
+        select(Email, EmailObservation, Firm, Domain)
+        .join(EmailObservation, EmailObservation.email_id == Email.id)
+        .join(ranked_observations, ranked_observations.c.observation_id == EmailObservation.id)
+        .join(Firm, Firm.id == EmailObservation.firm_id)
+        .join(Domain, Domain.id == EmailObservation.domain_id)
+        .where(ranked_observations.c.observation_rank == 1)
+    )
+
+
 @app.get("/api/emails",dependencies=[Depends(require_admin)])
 def emails(q:str="",state:str|None=None,limit:int=100,offset:int=0,db:Session=Depends(get_db)):
-    stmt=select(Email,EmailObservation,Firm,Domain).join(EmailObservation,EmailObservation.email_id==Email.id).join(Firm,Firm.id==EmailObservation.firm_id).join(Domain,Domain.id==EmailObservation.domain_id)
+    stmt=_email_observation_statement()
     stmt=stmt.where(~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)))
     if q: stmt=stmt.where(Email.normalized_email.ilike(f"%{q[:100]}%"))
     if state: stmt=stmt.where(Firm.state==state.upper())
-    rows=db.execute(stmt.order_by(Email.normalized_email).offset(max(offset,0)).limit(min(max(limit,1),500))).all()
+    rows=db.execute(stmt.order_by(Email.normalized_email,Firm.name).offset(max(offset,0)).limit(min(max(limit,1),500))).all()
     return [{"email":e.normalized_email,"firm":f.name,"website":d.website_url,"domain":d.registrable_domain,
              "city":f.city,"state":f.state,"phone":f.phone,"category":o.email_category,
              "syntax_status":e.syntax_status,"mx_status":e.mx_status,"source_url":o.source_url,
@@ -379,9 +436,10 @@ def emails(q:str="",state:str|None=None,limit:int=100,offset:int=0,db:Session=De
 def export_csv(state:str|None=None,db:Session=Depends(get_db)):
     def rows():
         yield ["firm_name","email","website","domain","city","state","phone","email_category","syntax_status","mx_status","source_url","extraction_date","confidence_score"]
-        stmt=select(Email,EmailObservation,Firm,Domain).join(EmailObservation,EmailObservation.email_id==Email.id).join(Firm,Firm.id==EmailObservation.firm_id).join(Domain,Domain.id==EmailObservation.domain_id)
+        stmt=_email_observation_statement()
         stmt=stmt.where(~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)))
         if state: stmt=stmt.where(Firm.state==state.upper())
+        stmt=stmt.order_by(Firm.name,Email.normalized_email)
         for e,o,f,d in db.execute(stmt.execution_options(stream_results=True).yield_per(1000)):
             yield [f.name,e.normalized_email,d.website_url,d.registrable_domain,f.city,f.state,f.phone,o.email_category,e.syntax_status,e.mx_status,o.source_url,o.first_seen.isoformat(),o.confidence_score]
     def stream():
