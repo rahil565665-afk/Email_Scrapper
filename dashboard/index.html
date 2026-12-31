@@ -49,6 +49,12 @@ h2{font-size:16px;margin:0 0 14px}.toolbar{display:flex;flex-wrap:wrap;gap:9px;a
   <p class="muted" style="margin:12px 0 0">These controls operate the durable PostgreSQL queue and connected crawler workers.</p>
  </section>
  <section class="card">
+  <div class="section-title"><h2>Collect public New York law-office data</h2><span class="pill">No paid API</span></div>
+  <p class="muted">One click downloads the official NYS Attorney Registrations dataset from data.ny.gov, groups attorneys by their reported company and New York office address, then downloads the New York OpenStreetMap extract to match official law-office websites. Verified websites are queued for the email crawler. The NYS dataset itself contains no website or email column; emails are extracted from matched firm websites. Records without a reliable website match remain unmatched rather than being guessed.</p>
+  <div class="toolbar"><button id="seedNys" disabled>Collect New York public data</button><span class="small">Official sources: data.ny.gov and Geofabrik/OpenStreetMap.</span></div>
+  <p class="small" style="margin:10px 0 0">The first collection downloads a regional OSM file (currently about 476 MB). It may take a while on a slower connection. New York-office records only are included; out-of-state office records in the attorney roll are not included in this source run.</p>
+ </section>
+ <section class="card">
   <div class="section-title"><h2>Import law-firm records</h2><span class="pill">CSV · JSON · JSONL</span></div>
   <div class="toolbar"><input id="file" type="file" accept=".csv,.json,.jsonl,.ndjson" disabled><input id="source" value="user_upload" placeholder="Source name"><button id="upload" disabled>Upload and queue</button></div>
   <p class="muted">Uploads are enabled only when PostgreSQL, the shared persistent import volume, and a live crawler worker are connected. The local Docker Compose deployment provides all three.</p>
@@ -107,6 +113,7 @@ async function loadEmails(){const rows=await api("/api/emails?q="+encodeURICompo
 window.review=async(id,decision)=>{try{await api("/api/domain-candidates/"+id+"/review?decision="+decision,{method:"POST"});await loadCandidates()}catch(e){notify(e.message)}};
 $("refreshCandidates").onclick=()=>loadCandidates().catch(e=>notify(e.message));$("refreshErrors").onclick=()=>loadErrors().catch(e=>notify(e.message));$("refreshWorkers").onclick=()=>initialize().catch(e=>notify(e.message));$("searchEmails").onclick=()=>loadEmails().catch(e=>notify(e.message));
 $("upload").onclick=async()=>{const file=$("file").files[0];if(!file)return notify("Choose a file first");const body=new FormData();body.append("file",file);body.append("source_name",$("source").value);try{await api("/api/imports",{method:"POST",body});notify("Import queued");await initialize()}catch(e){notify(e.message)}};
+$("seedNys").onclick=async()=>{try{$("seedNys").disabled=true;const result=await api("/api/sources/new-york",{method:"POST"});notify("New York public-data collection queued (import #"+result.import_id+")");await initialize()}catch(e){notify(e.message);await initialize().catch(()=>{})}};
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=async()=>{try{await api("/api/pipeline/"+b.dataset.mode,{method:"POST"});await initialize()}catch(e){notify(e.message)}});
 $("retry").onclick=async()=>{try{const r=await api("/api/jobs/retry-failed",{method:"POST"});notify("Retried "+r.retried+" jobs");await initialize()}catch(e){notify(e.message)}};
 (async()=>{try{await api("/api/auth/me");showApp();await initialize()}catch(e){showLogin()}})();
