@@ -52,11 +52,10 @@ flowchart TD
     C --> D[Firm office grouping]
     C --> E[SourceRecord and Attorney provenance]
     D --> F[Domain discovery / NYS OSM enrichment]
-    F --> G{Match confident?}
+    F --> G{Strong unique evidence?}
     G -->|Yes| H[Verified Domain]
-    G -->|Review needed| I[DomainCandidate pending]
-    I -->|Operator accepts| H
-    I -->|Operator rejects| J[Rejected candidate]
+    G -->|No| I[DomainCandidate auto_skipped]
+    H --> K[Durable crawl job]
     H --> K[Durable crawl job]
     K --> L[Robots-aware bounded crawler]
     L --> M[CrawledPage and EmailObservation]
@@ -81,7 +80,7 @@ There are two discovery paths:
 1. Generic discovery providers in `app/discovery.py`: optional Overpass/OpenStreetMap lookup and an optional administrator-configured JSON search API.
 2. The NYS-specific statewide path in `app/nys_source.py`: a streamed Geofabrik OSM PBF scan that matches lawyer offices against the imported NYS firm index.
 
-A website candidate is normalized and scored using firm-name similarity and available location/address/phone evidence. High-confidence evidence may be accepted automatically. Ambiguous matches are left for human review. Manual approval creates or reuses a `Domain` and queues a crawl job. A candidate is not itself permission to crawl: crawling is performed against an accepted/verified domain.
+A website candidate is normalized and scored using firm-name similarity and available location, address, phone, and ZIP evidence. A strong, unique match is accepted automatically, creates or reuses a verified `Domain`, and queues a crawl. Weak, ambiguous, social-profile, and directory candidates are marked `auto_skipped` with a reason; they do not block processing or require human review. Only a supplied website or an automatically accepted candidate is crawled.
 
 ### NYS-to-OSM workflow
 
@@ -91,7 +90,7 @@ A website candidate is normalized and scored using firm-name similarity and avai
 4. Completion queues `nys_osm_enrich`.
 5. The worker downloads the New York Geofabrik PBF. Byte-range support, exact content-range validation, identity encoding, retry limits, and a retained `.part` file support interrupted transfers.
 6. PyOsmium streams `office=lawyer` objects. The matcher compares names and available location/business evidence against NYS office rows.
-7. Strong matches create/reuse verified domains and enqueue crawls. Uncertain matches become pending `DomainCandidate` records.
+7. Strong, unambiguous matches create/reuse verified domains and enqueue crawls automatically. Low-confidence or ambiguous matches are retained as `DomainCandidate` rows with `review_status=auto_skipped` and an evidence-based skip reason.
 8. The crawler extracts email addresses only from public website content. The dashboard exposes discovered results and CSV export.
 
 The PBF is not loaded wholesale into memory. Keep the resumable download and streaming scan behavior when refactoring this path.
@@ -161,7 +160,7 @@ The export route is `GET /api/export.csv`. It streams the current email results,
 | `Firm` | Normalized firm/office identity, address, phone and optional website. |
 | `SourceRecord` | Raw row and source provenance for a firm. |
 | `Attorney` | Attorney identity and optional bar registration number linked to a firm/source row. |
-| `DomainCandidate` | Website candidate plus score/evidence and review status. |
+| `DomainCandidate` | Website candidate plus score/evidence and automatic disposition (`accepted`, `auto_skipped`, or legacy review status). |
 | `Domain` | Accepted/verified website and discovery evidence for a firm. |
 | `CrawlJob` | Durable import/discovery/enrichment/crawl job queue. |
 | `CrawlUrl` | URL queue/state for crawling a domain. |
@@ -187,9 +186,9 @@ The canonical SQLAlchemy definitions are in `app/models.py`; schema history is i
 | `app/ingestion.py` | CSV/JSON parsing, canonicalization, firm grouping, provenance persistence, batch checkpoints, and job enqueueing. |
 | `app/normalize.py` | Name/address/phone/state/ZIP/URL/domain normalization and identity-key construction. |
 | `app/nys_data.py` | NYS constants, source header detection, NYS record canonicalization/filtering, office identity, and OSM tag extraction. |
-| `app/nys_source.py` | Socrata pagination, PBF download/resume, PyOsmium scan, NYS/OSM match ranking, metrics, and enrichment persistence. |
+| `app/nys_source.py` | Socrata pagination, PBF download/resume, PyOsmium scan, NYS/OSM match ranking, automatic candidate decisions, legacy-pending resolution, metrics, and enrichment persistence. |
 | `app/discovery.py` | Optional Overpass and configured-search adapters, candidate scoring, and confidence rules. |
-| `app/worker.py` | Worker main loop, supported job dispatch, lease keeper, and heartbeat updates. |
+| `app/worker.py` | Worker main loop, import/discovery/enrichment/crawl job dispatch, one-time legacy candidate resolution, lease keeper, and heartbeat updates. |
 | `app/jobs.py` | Job claim, lock/lease recovery, retry/backoff, completion/failure, heartbeat, and pipeline mode. |
 | `app/crawler.py` | Robots-aware, bounded same-domain crawler, URL scheduling, SSRF protection, page capture, email extraction integration, and observations. |
 | `app/extraction.py` | HTML email extraction, representation cleanup, obfuscation parsing, categorization, and confidence assignment. |
