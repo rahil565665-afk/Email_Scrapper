@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     domain_search_api_key: str = ""
     common_crawl_index_url: str = ""
     common_crawl_max_urls: int = 100
+    # Official New York public-data enrichment. No paid API key is required.
+    nys_soda_app_token: str = ""
+    nys_osm_pbf_url: str = "https://download.geofabrik.de/north-america/us/new-york-latest.osm.pbf"
 
     @model_validator(mode="after")
     def validate_local_production_stack(self):
