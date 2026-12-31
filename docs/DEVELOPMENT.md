@@ -50,6 +50,8 @@ python -m pytest tests/test_email_export_dedup.py -q
 
 These focused commands are examples for the NYS/crawler/export regression tests. Run the full suite before calling a change validated.
 
+Automatic discovery changes should test these outcomes: supplied website/domain columns enqueue a crawl; strong unique NYS/OSM matches are accepted and queued; duplicate-name/city ties are skipped; weak candidates become `auto_skipped` instead of `pending`; and pre-existing pending candidates are processed by the worker's one-time resolution job.
+
 Run lint when available:
 
 ```powershell
