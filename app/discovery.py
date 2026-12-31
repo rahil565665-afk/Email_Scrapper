@@ -2,31 +2,82 @@ import logging, re, time
 import httpx
 from rapidfuzz.fuzz import token_set_ratio
 from app.config import settings
-from app.normalize import normalize_address, normalize_phone, normalize_url, registrable_domain
+from app.normalize import normalize_address, normalize_phone, normalize_url, normalize_zip, registrable_domain
 
 log = logging.getLogger(__name__)
 
 def score_domain_candidate(firm: dict, candidate: dict):
+    """Score a discovered website using independent business-identity evidence.
+
+    The weighted score is retained for operator diagnostics. Automatic acceptance
+    requires strong corroboration; a high name similarity by itself is not enough.
+    """
     url = normalize_url(candidate.get("website") or candidate.get("url"))
     if not url:
         return None
+
     name = str(firm.get("name") or "")
     other = str(candidate.get("name") or "")
-    name_score = token_set_ratio(name, other) * .40 if name and other else 0
-    city_match = bool(firm.get("city") and candidate.get("city") and str(firm["city"]).casefold() == str(candidate["city"]).casefold())
-    state_match = bool(firm.get("state") and candidate.get("state") and str(firm["state"]).casefold() == str(candidate["state"]).casefold())
+    name_ratio = token_set_ratio(name, other) if name and other else 0
+    name_score = name_ratio * 0.40
+
+    city_a = normalize_address(firm.get("city"))
+    city_b = normalize_address(candidate.get("city"))
+    city_match = bool(city_a and city_b and city_a == city_b)
+    state_match = bool(
+        firm.get("state")
+        and candidate.get("state")
+        and str(firm["state"]).casefold() == str(candidate["state"]).casefold()
+    )
     location = 15 if city_match and (state_match or not candidate.get("state")) else 0
-    address_a, address_b = normalize_address(firm.get("address")), normalize_address(candidate.get("address"))
-    address = 20 * token_set_ratio(address_a, address_b) / 100 if address_a and address_b and token_set_ratio(address_a,address_b) >= 70 else 0
-    phone_a, phone_b = normalize_phone(firm.get("phone")), normalize_phone(candidate.get("phone"))
-    phone = 15 if phone_a and phone_a == phone_b else 0
+
+    address_a = normalize_address(firm.get("address"))
+    address_b = normalize_address(candidate.get("address"))
+    address_ratio = token_set_ratio(address_a, address_b) if address_a and address_b else 0
+    address = 20 * address_ratio / 100 if address_ratio >= 70 else 0
+
+    phone_a = normalize_phone(firm.get("phone"))
+    phone_b = normalize_phone(candidate.get("phone"))
+    phone_match = bool(phone_a and phone_b and phone_a == phone_b)
+
+    zip_a = normalize_zip(firm.get("zip_code"))
+    zip_b = normalize_zip(candidate.get("zip_code"))
+    zip_match = bool(zip_a and zip_b and zip_a == zip_b)
+
     confirmed = bool(candidate.get("identity_confirmed"))
-    score = round(min(100, name_score + location + address + phone + (10 if confirmed else 0)), 2)
-    corroborated = city_match or address >= 14 or phone == 15 or confirmed
-    return {"url":url,"domain":registrable_domain(url),"score":score,
-            "evidence":{"name_similarity":round(name_score,2),"city_match":city_match,"state_match":state_match,
-                        "address_score":round(address,2),"phone_match":bool(phone),"identity_confirmed":confirmed},
-            "auto_accept":score >= 85 and name_score >= 34 and corroborated}
+    phone_score = 15 if phone_match else 0
+    zip_score = 10 if zip_match else 0
+    score = round(
+        min(100, name_score + location + address + phone_score + zip_score + (10 if confirmed else 0)),
+        2,
+    )
+
+    corroborators = sum((city_match, address >= 18, phone_match, zip_match, confirmed))
+    strong_exact_identity = name_ratio >= 99 and city_match and corroborators >= 2
+    strong_verified_identity = name_ratio >= 95 and corroborators >= 2 and (address >= 18 or phone_match or zip_match)
+    auto_accept = (
+        (score >= 85 and name_score >= 34 and (city_match or address >= 14 or phone_match or zip_match or confirmed))
+        or strong_exact_identity
+        or strong_verified_identity
+    )
+
+    return {
+        "url": url,
+        "domain": registrable_domain(url),
+        "score": score,
+        "evidence": {
+            "name_similarity": round(name_score, 2),
+            "name_similarity_percent": round(name_ratio, 2),
+            "city_match": city_match,
+            "state_match": state_match,
+            "address_score": round(address, 2),
+            "phone_match": phone_match,
+            "zip_match": zip_match,
+            "identity_confirmed": confirmed,
+        },
+        "auto_accept": auto_accept,
+        "auto_skip_reason": None if auto_accept else "insufficient_identity_evidence",
+    }
 
 class DomainProvider:
     name = "base"
