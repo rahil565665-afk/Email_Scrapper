@@ -16,7 +16,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.discovery import score_domain_candidate
 from app.models import Domain, DomainCandidate, Firm, SourceImport
-from app.normalize import normalize_name, normalize_state, normalize_url, registrable_domain
+from app.normalize import normalize_address, normalize_name, normalize_phone, normalize_state, normalize_url, normalize_zip, registrable_domain
 from app.nys_data import (
     NYS_OSM_ATTRIBUTION_URL,
     NYS_OSM_PBF_URL,
@@ -28,6 +28,35 @@ log = logging.getLogger("email_scrapper.nys_source")
 PAGE_SIZE = 50_000
 MAX_NYS_ROWS = 1_000_000
 MAX_OSM_BYTES = 2 * 1024 * 1024 * 1024
+
+# OSM sometimes contains social profiles and lawyer-directory pages in its website
+# tag. Those are not treated as the firm's official website for automatic crawling.
+NON_FIRM_WEBSITE_DOMAINS = {
+    "facebook.com",
+    "instagram.com",
+    "linkedin.com",
+    "twitter.com",
+    "x.com",
+    "youtube.com",
+    "youtu.be",
+    "yelp.com",
+    "avvo.com",
+    "justia.com",
+    "lawyers.com",
+    "findlaw.com",
+    "martindale.com",
+    "superlawyers.com",
+    "nolo.com",
+    "lawinfo.com",
+}
+
+
+def _is_eligible_firm_website(url: str | None) -> bool:
+    normalized = normalize_url(url)
+    if not normalized:
+        return False
+    domain = registrable_domain(normalized)
+    return domain not in NON_FIRM_WEBSITE_DOMAINS
 
 
 def _user_agent() -> str:
@@ -369,7 +398,16 @@ def _load_ny_firm_index(db) -> tuple[dict[str, list[dict[str, Any]]], dict[str, 
     by_name: dict[str, list[dict[str, Any]]] = {}
     by_city: dict[str, list[dict[str, Any]]] = {}
     statement = (
-        select(Firm.id, Firm.name, Firm.normalized_name, Firm.city, Firm.state, Firm.address, Firm.phone)
+        select(
+            Firm.id,
+            Firm.name,
+            Firm.normalized_name,
+            Firm.city,
+            Firm.state,
+            Firm.address,
+            Firm.phone,
+            Firm.zip_code,
+        )
         .where(Firm.state == "NY")
     )
     result = db.execute(statement.execution_options(stream_results=True)).yield_per(2000)
@@ -382,6 +420,7 @@ def _load_ny_firm_index(db) -> tuple[dict[str, list[dict[str, Any]]], dict[str, 
             "state": row.state,
             "address": row.address,
             "phone": row.phone,
+            "zip_code": row.zip_code,
         }
         name_key = normalize_name(item["name"])
         city_key = normalize_name(item["city"])
@@ -392,13 +431,72 @@ def _load_ny_firm_index(db) -> tuple[dict[str, list[dict[str, Any]]], dict[str, 
     return by_name, by_city
 
 
+def _has_strong_osm_identity(
+    office: dict[str, Any],
+    match: dict[str, Any],
+    ranked: list[dict[str, Any]],
+    by_name: dict[str, list[dict[str, Any]]],
+) -> tuple[bool, str | None]:
+    """Decide whether one OSM website can be crawled without operator review.
+
+    Exact firm name plus a unique office in the same city is sufficient. When a
+    firm name is duplicated within a city, address/phone/ZIP evidence must identify
+    one winner. Fuzzy names need near-exact similarity, matching city, a second
+    independent location signal, and a clear score margin.
+    """
+    firm = match["firm"]
+    evidence = match["score"]["evidence"]
+    name_key = normalize_name(office.get("name"))
+    firm_key = normalize_name(firm.get("name"))
+    exact_name = bool(name_key and name_key == firm_key)
+    exact_name_matches = by_name.get(name_key, []) if name_key else []
+    city_key = normalize_name(office.get("city"))
+    same_city = [
+        item for item in exact_name_matches
+        if city_key and normalize_name(item.get("city")) == city_key
+    ]
+
+    if exact_name and city_key and len(same_city) == 1 and same_city[0]["id"] == firm["id"]:
+        return True, None
+
+    strong_location = (
+        bool(evidence.get("phone_match"))
+        or float(evidence.get("address_score") or 0) >= 18
+        or bool(evidence.get("zip_match"))
+    )
+    if exact_name and len(exact_name_matches) == 1 and strong_location:
+        return True, None
+
+    if exact_name and len(same_city) > 1 and strong_location:
+        top_margin = (
+            ranked[0]["score"]["score"] - ranked[1]["score"]["score"]
+            if len(ranked) > 1 else 100
+        )
+        if ranked and ranked[0]["firm"]["id"] == firm["id"] and top_margin >= 12:
+            return True, None
+
+    name_similarity = float(evidence.get("name_similarity_percent") or 0)
+    city_match = bool(evidence.get("city_match"))
+    if not exact_name and name_similarity >= 97 and city_match and strong_location:
+        top_margin = (
+            ranked[0]["score"]["score"] - ranked[1]["score"]["score"]
+            if len(ranked) > 1 else 100
+        )
+        if ranked and ranked[0]["firm"]["id"] == firm["id"] and top_margin >= 12:
+            return True, None
+
+    if len(ranked) > 1 and ranked[0]["score"]["score"] - ranked[1]["score"]["score"] < 8:
+        return False, "ambiguous_top_matches"
+    return False, "insufficient_identity_evidence"
+
+
 def _rank_firm_matches(
     office: dict[str, Any],
     by_name: dict[str, list[dict[str, Any]]],
     by_city: dict[str, list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
     name_key = normalize_name(office.get("name"))
-    if not name_key or not office.get("website"):
+    if not name_key or not _is_eligible_firm_website(office.get("website")):
         return []
 
     exact = by_name.get(name_key, [])
@@ -427,6 +525,7 @@ def _rank_firm_matches(
                 "state": office.get("state") or "NY",
                 "address": office.get("address"),
                 "phone": office.get("phone"),
+                "zip_code": office.get("zip_code"),
                 "website": office.get("website"),
             },
         )
@@ -434,11 +533,16 @@ def _rank_firm_matches(
             ranked.append({"firm": firm, "score": score})
     ranked.sort(key=lambda item: item["score"]["score"], reverse=True)
 
+    for item in ranked:
+        accepted, reason = _has_strong_osm_identity(office, item, ranked, by_name)
+        item["score"]["auto_accept"] = accepted
+        item["score"]["auto_skip_reason"] = reason
+
     if len(ranked) > 1 and ranked[0]["score"]["score"] - ranked[1]["score"]["score"] < 8:
-        # A near-tie is ambiguous. Neither candidate should be auto-approved;
-        # otherwise the lower-ranked candidate could still be accepted silently.
+        # A near-tie is ambiguous. Do not accept either office-to-firm association.
         for item in ranked[:2]:
             item["score"]["auto_accept"] = False
+            item["score"]["auto_skip_reason"] = "ambiguous_top_matches"
     return ranked[:2]
 
 
@@ -448,7 +552,7 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
     firm = match["firm"]
     score = match["score"]
     website = normalize_url(score["url"])
-    if not website:
+    if not website or not _is_eligible_firm_website(website):
         return "ignored"
     domain_name = registrable_domain(website)
     evidence = {
@@ -466,6 +570,10 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
             DomainCandidate.candidate_url == website,
         )
     )
+    if candidate is not None and candidate.review_status == "rejected":
+        # Preserve an explicit prior operator rejection.
+        return "ignored_rejected"
+
     existing_domain = db.scalar(
         select(Domain).where(
             Domain.firm_id == firm["id"],
@@ -473,12 +581,21 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         )
     )
     if existing_domain:
-        if candidate is not None and candidate.review_status == "pending":
+        enqueue(
+            db,
+            f"crawl:{existing_domain.id}",
+            "crawl",
+            firm_id=firm["id"],
+            domain_id=existing_domain.id,
+            priority=80,
+        )
+        if candidate is not None:
             candidate.review_status = "accepted"
             candidate.reviewed_at = utcnow()
+            candidate.evidence = {**(candidate.evidence or {}), **evidence, "automatic_decision": "reused_existing_domain"}
         return "existing"
 
-    if score["auto_accept"]:
+    if score.get("auto_accept"):
         domain = Domain(
             firm_id=firm["id"],
             domain=domain_name,
@@ -491,9 +608,10 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         )
         db.add(domain)
         db.flush()
-        if candidate is not None and candidate.review_status == "pending":
+        if candidate is not None:
             candidate.review_status = "accepted"
             candidate.reviewed_at = utcnow()
+            candidate.evidence = {**(candidate.evidence or {}), **evidence, "automatic_decision": "accepted"}
         enqueue(
             db,
             f"crawl:{domain.id}",
@@ -504,6 +622,8 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         )
         return "accepted"
 
+    skip_reason = score.get("auto_skip_reason") or "insufficient_identity_evidence"
+    skipped_evidence = {**evidence, "automatic_decision": "auto_skipped", "automatic_decision_reason": skip_reason}
     if candidate is None:
         db.add(
             DomainCandidate(
@@ -511,14 +631,124 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
                 candidate_url=website,
                 source="openstreetmap_geofabrik_ny",
                 confidence_score=score["score"],
-                evidence=evidence,
-                review_status="pending",
+                evidence=skipped_evidence,
+                review_status="auto_skipped",
+                reviewed_at=utcnow(),
             )
         )
-    elif candidate.review_status == "pending" and score["score"] > candidate.confidence_score:
-        candidate.confidence_score = score["score"]
-        candidate.evidence = evidence
-    return "review"
+    else:
+        candidate.confidence_score = max(candidate.confidence_score, score["score"])
+        candidate.evidence = skipped_evidence
+        candidate.review_status = "auto_skipped"
+        candidate.reviewed_at = utcnow()
+    return "auto_skipped_ambiguous" if skip_reason == "ambiguous_top_matches" else "auto_skipped_low_confidence"
+
+
+def _legacy_candidate_is_safe_to_accept(db, candidate: DomainCandidate, firm: Firm, name_city_cache: dict[tuple[str, str], int]) -> bool:
+    """Conservatively auto-approve strong pending OSM matches from older runs."""
+    evidence = candidate.evidence or {}
+    if candidate.source != "openstreetmap_geofabrik_ny":
+        return False
+    if not evidence.get("osm_element_id") or not evidence.get("osm_element_type"):
+        return False
+    if not evidence.get("city_match") or float(evidence.get("name_similarity") or 0) < 39.5:
+        return False
+    if not _is_eligible_firm_website(candidate.candidate_url):
+        return False
+
+    name_key = firm.normalized_name or normalize_name(firm.name)
+    city_key = normalize_name(firm.city)
+    cache_key = (name_key, city_key)
+    if cache_key not in name_city_cache:
+        same_name_rows = db.scalars(
+            select(Firm).where(Firm.normalized_name == name_key, Firm.state == "NY")
+        ).all()
+        name_city_cache[cache_key] = sum(
+            1 for item in same_name_rows if normalize_name(item.city) == city_key
+        )
+    return name_city_cache[cache_key] == 1
+
+
+def auto_resolve_legacy_pending_candidates(db, batch_size: int = 250) -> dict[str, int]:
+    """Resolve old pending candidates without requiring manual action.
+
+    High-confidence, unique exact-name/city OSM matches are accepted and crawled.
+    Other legacy candidates are marked auto_skipped with an explanation; they do
+    not hold the import pipeline open for operator review.
+    """
+    from app.ingestion import enqueue
+
+    totals = {"accepted": 0, "reused": 0, "auto_skipped": 0}
+    name_city_cache: dict[tuple[str, str], int] = {}
+
+    while True:
+        candidates = db.scalars(
+            select(DomainCandidate)
+            .where(DomainCandidate.review_status == "pending")
+            .order_by(DomainCandidate.id)
+            .limit(batch_size)
+        ).all()
+        if not candidates:
+            break
+
+        for candidate in candidates:
+            firm = db.get(Firm, candidate.firm_id)
+            url = normalize_url(candidate.candidate_url)
+            can_accept = bool(firm and url and _legacy_candidate_is_safe_to_accept(
+                db, candidate, firm, name_city_cache
+            ))
+            if can_accept and firm is not None and url is not None:
+                domain_name = registrable_domain(url)
+                domain = db.scalar(
+                    select(Domain).where(
+                        Domain.firm_id == firm.id,
+                        Domain.registrable_domain == domain_name,
+                    )
+                )
+                if domain is None:
+                    domain = Domain(
+                        firm_id=firm.id,
+                        domain=domain_name,
+                        registrable_domain=domain_name,
+                        website_url=url,
+                        discovery_source=candidate.source,
+                        confidence_score=candidate.confidence_score,
+                        verification_status="verified",
+                        verification_evidence=candidate.evidence or {},
+                    )
+                    db.add(domain)
+                    db.flush()
+                    totals["accepted"] += 1
+                else:
+                    totals["reused"] += 1
+
+                enqueue(
+                    db,
+                    f"crawl:{domain.id}",
+                    "crawl",
+                    firm_id=firm.id,
+                    domain_id=domain.id,
+                    priority=80,
+                )
+                candidate.review_status = "accepted"
+                candidate.evidence = {
+                    **(candidate.evidence or {}),
+                    "automatic_decision": "accepted_legacy_unique_exact_name_city",
+                }
+            else:
+                candidate.review_status = "auto_skipped"
+                candidate.evidence = {
+                    **(candidate.evidence or {}),
+                    "automatic_decision": "auto_skipped",
+                    "automatic_decision_reason": "legacy_match_did_not_meet_automatic_confidence_rules",
+                }
+                totals["auto_skipped"] += 1
+            candidate.reviewed_at = utcnow()
+
+        db.commit()
+
+    log.info("Legacy pending domain candidates automatically resolved: %s", totals)
+    return totals
 
 
 def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
@@ -549,6 +779,9 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
         "matched": 0,
         "domains_accepted": 0,
         "domains_already_present": 0,
+        "auto_skipped_ambiguous": 0,
+        "auto_skipped_low_confidence": 0,
+        "non_firm_websites_skipped": 0,
         "review_candidates": 0,
     }
     since_commit = 0
@@ -565,6 +798,9 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
         if not website:
             totals["offices_without_website"] += 1
             return
+        if not _is_eligible_firm_website(website):
+            totals["non_firm_websites_skipped"] += 1
+            return
         totals["offices_with_website"] += 1
         office["website"] = website
         matches = _rank_firm_matches(office, by_name, by_city)
@@ -576,8 +812,10 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
             outcome = _save_osm_match(db, office, match)
             if outcome == "accepted":
                 totals["domains_accepted"] += 1
-            elif outcome == "review":
-                totals["review_candidates"] += 1
+            elif outcome == "auto_skipped_ambiguous":
+                totals["auto_skipped_ambiguous"] += 1
+            elif outcome == "auto_skipped_low_confidence":
+                totals["auto_skipped_low_confidence"] += 1
             elif outcome == "existing":
                 totals["domains_already_present"] += 1
         since_commit += 1
