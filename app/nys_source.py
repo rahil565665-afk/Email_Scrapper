@@ -435,7 +435,10 @@ def _rank_firm_matches(
     ranked.sort(key=lambda item: item["score"]["score"], reverse=True)
 
     if len(ranked) > 1 and ranked[0]["score"]["score"] - ranked[1]["score"]["score"] < 8:
-        ranked[0]["score"]["auto_accept"] = False
+        # A near-tie is ambiguous. Neither candidate should be auto-approved;
+        # otherwise the lower-ranked candidate could still be accepted silently.
+        for item in ranked[:2]:
+            item["score"]["auto_accept"] = False
     return ranked[:2]
 
 
