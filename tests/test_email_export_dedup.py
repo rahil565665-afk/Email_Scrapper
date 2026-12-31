@@ -1,0 +1,118 @@
+from app.main import _email_observation_statement
+from app.models import CrawledPage, Domain, Email, EmailObservation, Firm
+
+
+def _firm(db, name, identity):
+    firm = Firm(
+        name=name,
+        normalized_name=name.casefold(),
+        identity_key=identity,
+        city="New York",
+        state="NY",
+    )
+    db.add(firm)
+    db.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain=f"{identity}.example",
+        registrable_domain=f"{identity}.example",
+        website_url=f"https://{identity}.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db.add(domain)
+    db.flush()
+    return firm, domain
+
+
+def _page(db, domain, path):
+    page = CrawledPage(
+        domain_id=domain.id,
+        url=f"https://{domain.registrable_domain}/{path}",
+        http_status=200,
+        content_type="text/html",
+    )
+    db.add(page)
+    db.flush()
+    return page
+
+
+def test_email_query_returns_one_row_per_firm_email_pair(db_session):
+    firm, domain = _firm(db_session, "Smith Law", "smith-law")
+    first_page = _page(db_session, domain, "contact")
+    second_page = _page(db_session, domain, "attorneys")
+    shared_email = Email(
+        normalized_email="info@smith-law.example",
+        syntax_status="valid",
+        dns_status="resolved",
+        mx_status="mx_found",
+    )
+    db_session.add(shared_email)
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            EmailObservation(
+                email_id=shared_email.id,
+                firm_id=firm.id,
+                domain_id=domain.id,
+                page_id=first_page.id,
+                source_url=first_page.url,
+                original_representation="info@smith-law.example",
+                extraction_method="mailto",
+                email_category="general_business",
+            ),
+            EmailObservation(
+                email_id=shared_email.id,
+                firm_id=firm.id,
+                domain_id=domain.id,
+                page_id=second_page.id,
+                source_url=second_page.url,
+                original_representation="info@smith-law.example",
+                extraction_method="visible_text",
+                email_category="general_business",
+            ),
+        ]
+    )
+    db_session.commit()
+
+    rows = db_session.execute(_email_observation_statement()).all()
+    assert len(rows) == 1
+    assert rows[0][0].normalized_email == "info@smith-law.example"
+    assert rows[0][2].name == "Smith Law"
+
+
+def test_same_email_can_remain_associated_with_two_distinct_firms(db_session):
+    firm_a, domain_a = _firm(db_session, "Smith Law", "smith")
+    firm_b, domain_b = _firm(db_session, "Jones Law", "jones")
+    email = Email(
+        normalized_email="office@shared.example",
+        syntax_status="valid",
+        dns_status="resolved",
+        mx_status="mx_found",
+    )
+    db_session.add(email)
+    db_session.flush()
+
+    for firm, domain, path in (
+        (firm_a, domain_a, "contact"),
+        (firm_b, domain_b, "contact"),
+    ):
+        page = _page(db_session, domain, path)
+        db_session.add(
+            EmailObservation(
+                email_id=email.id,
+                firm_id=firm.id,
+                domain_id=domain.id,
+                page_id=page.id,
+                source_url=page.url,
+                original_representation="office@shared.example",
+                extraction_method="mailto",
+                email_category="general_business",
+            )
+        )
+    db_session.commit()
+
+    rows = db_session.execute(_email_observation_statement()).all()
+    assert len(rows) == 2
+    assert {row[2].name for row in rows} == {"Smith Law", "Jones Law"}
