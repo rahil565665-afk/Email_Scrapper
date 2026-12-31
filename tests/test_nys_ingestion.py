@@ -51,8 +51,16 @@ def test_nys_batch_groups_attorneys_by_office_and_is_repeat_safe(db_session):
     firms = db_session.scalars(select(Firm)).all()
     assert len(firms) == 1
     assert firms[0].name == "Smith & Jones LLP"
-    assert len(db_session.scalars(select(Attorney)).all()) == 2
-    assert len(db_session.scalars(select(SourceRecord)).all()) == 2
+    attorneys = db_session.scalars(select(Attorney)).all()
+    source_records = db_session.scalars(select(SourceRecord)).all()
+    assert len(attorneys) == 2
+    assert len(source_records) == 2
+    source_by_id = {record.id: record for record in source_records}
+    assert all(attorney.source_record_id in source_by_id for attorney in attorneys)
+    assert {
+        source_by_id[attorney.source_record_id].raw_record["registration_number"]
+        for attorney in attorneys
+    } == {"1111111", "2222222"}
 
     valid_again, inserted_again = _persist_nys_batch(
         db_session,
