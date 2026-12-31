@@ -43,7 +43,7 @@ It queues the official NYS attorney-registration download. The worker then:
 4. downloads the New York Geofabrik OSM PBF;
 5. streams lawyer-office objects through PyOsmium;
 6. matches firms to office websites;
-7. queues crawls for accepted domains and leaves uncertain matches for manual review.
+7. automatically accepts strong, unique matches and queues their crawls; weak or ambiguous matches are recorded as `auto_skipped` with an explanation.
 
 The endpoint refuses a new run when it detects an active NYS import or its key jobs. It does not mean that a second collector run is always useful. Before starting another run, inspect the existing source import and jobs in the dashboard. If the firms are already imported, do not click the collector again just because the email count is zero.
 
@@ -63,7 +63,7 @@ Follow API logs separately:
 docker compose logs --since=10m -f api
 ```
 
-Useful dashboard counters include firms, verified domains, pending candidates, crawled domains, emails, jobs by status, and failed jobs.
+Useful dashboard counters include firms, verified domains, auto-skipped sites, crawled domains, emails, jobs by status, and failed jobs.
 
 The NYS OSM enrichment completion log includes counters such as:
 - `osm_law_offices`
@@ -74,21 +74,30 @@ The NYS OSM enrichment completion log includes counters such as:
 - `matched`
 - `domains_accepted`
 - `domains_already_present`
-- `review_candidates`
+- `auto_skipped_ambiguous`
+- `auto_skipped_low_confidence`
+- `non_firm_websites_skipped`
 
 Interpret the stages separately:
 - Firms imported but zero domains: enrichment has not completed, no candidate office websites were found, or matching did not accept any domain.
 - Domains accepted but zero emails: crawl jobs still need to run, sites may be inaccessible, or pages may not publish an email.
-- Pending candidates: review each firm/URL/evidence pair; accept only a genuine official site and reject incorrect matches.
+- Auto-skipped candidates: these did not meet the evidence rules, so the crawler did not visit them. They do not require action.
 - Emails found: inspect source-page evidence and validation status before exporting.
 
 An OSM `email` tag is included in enrichment diagnostics; it should not be treated as a stored email result unless code is deliberately extended and tested to persist that tag with provenance.
 
-## 5. Review website candidates
+## 5. Automatic website decisions
 
-Open **Domain candidates · manual review** in the dashboard. Verify the firm's identity and the candidate website before accepting it.
+No domain-approval action is required. The system automatically accepts only supported matches:
 
-Accepting a candidate creates or reuses the firm's domain record and queues a crawl. Rejecting a candidate records the review decision. Do not approve a guessed domain solely because its name looks similar.
+- An exact normalized firm name plus a unique NYS office in the matching city can be accepted automatically.
+- When a name is duplicated, address, phone, ZIP, and a clear score margin must identify one winner.
+- Fuzzy matches need near-exact name similarity, matching city, an independent location signal, and a clear score margin.
+- Social-network profiles and common lawyer-directory pages are excluded as firm-owned websites.
+
+Weak or ambiguous candidates are saved as `auto_skipped` with an explanation. They are not crawled and do not block the processing of other firms. The dashboard's skipped-sites panel is informational only.
+
+A one-time worker job resolves pending candidates created by older releases: strong, unique exact-name/city OSM matches are promoted and queued for crawling; the rest are automatically skipped. This reuses the existing database records and does not require downloading the OSM PBF again.
 
 A website listed in OSM is a public map contribution, not a guarantee that it is current, official, or controlled by the firm.
 
@@ -146,7 +155,7 @@ The error log is historical and can retain earlier failures after recovery. Comp
 
 ### Zero verified domains
 
-Confirm the NYS import completed and the OSM enrichment job actually ran. Review the enrichment metrics. OSM does not map every law firm and the pipeline intentionally avoids inventing websites. Pending candidates need operator review.
+Confirm the NYS import completed and the OSM enrichment job actually ran. Review the enrichment metrics, especially `offices_with_website`, `matched`, `domains_accepted`, and the automatic skip counters. OSM does not map every law firm and the pipeline intentionally avoids inventing websites. Weak matches are skipped automatically instead of being sent for approval.
 
 ### Zero emails after domains are accepted
 
@@ -184,8 +193,8 @@ The SQL dump does not include files in `app-data`. Back up the shared import vol
 | `POST /api/sources/new-york` | Queue NYS public-data collection. |
 | `POST /api/pipeline/{start,resume,pause,stop}` | Change global pipeline mode. |
 | `POST /api/jobs/retry-failed` | Retry currently failed jobs. |
-| `GET /api/domain-candidates` | Review pending website candidates. |
-| `POST /api/domain-candidates/{id}/review` | Accept or reject a candidate. |
+| `GET /api/domain-candidates?status=auto_skipped` | Inspect candidates automatically skipped for insufficient or ambiguous evidence. |
+| `POST /api/domain-candidates/{id}/review` | Legacy/manual override endpoint retained for compatibility; not required in the automatic workflow. |
 | `GET /api/emails` | Browse discovered email results. |
 | `GET /api/export.csv` | Stream unsuppressed CSV results. |
 | `GET /api/workers` | Inspect worker heartbeats. |
