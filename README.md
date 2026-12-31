@@ -153,7 +153,7 @@ The NYS dataset page states that its records are public information under 22 NYC
 
 ### 5. Operate the pipeline
 
-Use the dashboard to start, pause, resume, stop, retry failed jobs, review domain candidates, search results, and export unsuppressed contacts.
+Use the dashboard to start, pause, resume, stop, retry failed jobs, inspect automatically skipped website candidates (for diagnostics only), search results, and export unsuppressed contacts. No domain approval is required.
 
 Useful PowerShell commands:
 
