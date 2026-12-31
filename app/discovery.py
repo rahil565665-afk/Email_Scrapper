@@ -4,6 +4,19 @@ from rapidfuzz.fuzz import token_set_ratio
 from app.config import settings
 from app.normalize import normalize_address, normalize_phone, normalize_url, normalize_zip, registrable_domain
 
+NON_FIRM_WEBSITE_DOMAINS = {
+    "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com",
+    "youtube.com", "youtu.be", "yelp.com", "avvo.com", "justia.com",
+    "lawyers.com", "findlaw.com", "martindale.com", "superlawyers.com",
+    "nolo.com", "lawinfo.com",
+}
+
+
+def is_eligible_website_url(value: str | None) -> bool:
+    """Reject social profiles and directory listings as firm-owned websites."""
+    url = normalize_url(value)
+    return bool(url and registrable_domain(url) not in NON_FIRM_WEBSITE_DOMAINS)
+
 log = logging.getLogger(__name__)
 
 def score_domain_candidate(firm: dict, candidate: dict):
@@ -12,7 +25,10 @@ def score_domain_candidate(firm: dict, candidate: dict):
     The weighted score is retained for operator diagnostics. Automatic acceptance
     requires strong corroboration; a high name similarity by itself is not enough.
     """
-    url = normalize_url(candidate.get("website") or candidate.get("url"))
+    raw_url = candidate.get("website") or candidate.get("url")
+    if not is_eligible_website_url(raw_url):
+        return None
+    url = normalize_url(raw_url)
     if not url:
         return None
 
