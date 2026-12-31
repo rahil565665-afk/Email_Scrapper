@@ -76,7 +76,7 @@ def test_robots_txt_rules_are_still_respected():
 
     class Response:
         status_code = 200
-        text = "User-agent: *\\nDisallow: /private"
+        text = "User-agent: *\nDisallow: /private"
 
     class Client:
         def get(self, _url):
