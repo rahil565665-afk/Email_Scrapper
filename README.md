@@ -25,7 +25,7 @@ The README is the operator quick-start. The following documents provide the deep
 - CSV, JSON array, JSON Lines, and single-object JSON ingestion with provenance.
 - Conservative firm/attorney normalization and deduplication.
 - Explicit websites plus optional OpenStreetMap and administrator-configured search discovery.
-- Confidence scoring and manual review for uncertain domain candidates.
+- Confidence-based automatic domain acceptance; weak and ambiguous matches are automatically skipped rather than blocking the pipeline.
 - PostgreSQL `FOR UPDATE SKIP LOCKED` queue, leases, heartbeats, retries, pause/resume, and multiple workers.
 - Shared persistent file storage so API uploads remain readable by independent workers.
 - Robots-aware, rate-limited, resumable crawling of verified domains only.
@@ -136,7 +136,7 @@ The dashboard has a **Collect public New York law-office data** button. This is 
 1. The worker downloads the official **NYS Attorney Registrations** dataset (dataset ID `eqw2-r5nb`) from the Socrata Open Data API in 50,000-row pages.
 2. It keeps records with a company/office name and a New York office address, groups different attorneys at the same office using company name plus office location, and retains each attorney registration record for provenance.
 3. After the attorney data import completes, the worker downloads the public New York OpenStreetMap PBF extract from Geofabrik. PyOsmium streams objects tagged `office=lawyer`; it does not load the full PBF into memory.
-4. The matcher compares OSM office names and available city, address, and phone data with the NYS office records. High-confidence matches become verified domains and are queued for crawling. Uncertain matches appear under **Domain candidates · manual review**.
+4. The matcher compares OSM office names and available city, address, phone, and ZIP evidence with the NYS office records. Strong, unique matches become verified domains and are queued for crawling automatically. Weak, ambiguous, social-profile, and directory matches are recorded as automatically skipped; no operator approval is required.
 5. The existing crawler visits accepted websites within its configured page/depth limits and extracts only publicly published email addresses. Email results appear under **Discovered business emails** and can be exported as CSV.
 
 Official source references:
@@ -147,7 +147,7 @@ Official source references:
 
 **Important coverage limitations:** The NYS dataset contains attorney registration, company/office, address, phone, status, and admission fields. It does **not** contain a website or email column. It covers people admitted to the New York bar, including attorneys whose offices are outside New York; this workflow deliberately filters to records whose registered office state is NY. The OSM extract is a separate public map dataset and does not list every law office. A firm without a reliable OSM website match remains unmatched; the application does not invent a domain or email address. Accordingly, this workflow will not produce an email for every NYS registration.
 
-The first OSM download is a regional PBF file (about 0.5 GB at the time this workflow was added; size changes as the extract is updated). The completed NYS CSV is retained in the shared import volume for provenance; the temporary OSM PBF is removed after a successful enrichment run. A failed OSM enrichment retains the downloaded PBF so a retry does not need to download it again.
+The workflow is unattended after it is started: website matching, confidence decisions, crawling, email extraction, and CSV generation run in the background. A candidate that lacks sufficient evidence is safely skipped instead of waiting for manual approval. The first OSM download is a regional PBF file (about 0.5 GB at the time this workflow was added; size changes as the extract is updated). The completed NYS CSV is retained in the shared import volume for provenance; the temporary OSM PBF is removed after a successful enrichment run. A failed OSM enrichment retains the downloaded PBF so a retry does not need to download it again.
 
 The NYS dataset page states that its records are public information under 22 NYCRR 118. Review the NY Open Data terms before commercial reuse. OpenStreetMap data is provided under the ODbL; preserve attribution and assess any share-alike obligations for derivative databases. Public availability does not itself authorize unrestricted marketing.
 
@@ -220,7 +220,7 @@ Management endpoints require the dashboard session or `X-Admin-Token`; `/health`
 | Statistics | `GET /api/stats` |
 | Pause/resume/stop/start | `POST /api/pipeline/{pause,resume,stop,start}` |
 | Retry failed jobs | `POST /api/jobs/retry-failed` |
-| Review domain candidates | `GET /api/domain-candidates` |
+| Inspect automatically skipped website candidates | `GET /api/domain-candidates?status=auto_skipped` |
 | Manually assign a website | `POST /api/firms/{firm_id}/domain` |
 | Browse firms/emails | `GET /api/firms`, `GET /api/emails` |
 | Export unsuppressed contacts | `GET /api/export.csv` |
