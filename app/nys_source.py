@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.discovery import is_eligible_website_url, score_domain_candidate
-from app.models import Domain, DomainCandidate, Firm, SourceImport
+from app.models import Domain, DomainCandidate, Firm, SourceImport, utcnow
 from app.normalize import normalize_name, normalize_state, normalize_url, registrable_domain
 from app.nys_data import (
     NYS_OSM_ATTRIBUTION_URL,
