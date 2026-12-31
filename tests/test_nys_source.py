@@ -299,3 +299,77 @@ def test_legacy_ambiguous_candidate_is_auto_skipped_without_crawl(db_session):
     assert candidate.review_status == "auto_skipped"
     assert db_session.query(Domain).count() == 0
     assert db_session.query(CrawlJob).filter_by(job_type="crawl").count() == 0
+
+
+def test_high_confidence_osm_match_automatically_queues_crawl(db_session):
+    from app.models import CrawlJob, Domain, Firm
+
+    firm = Firm(
+        name="Example Legal Group",
+        normalized_name="example legal group",
+        identity_key="test:example-legal-group-auto",
+        city="New York",
+        state="NY",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    match = {
+        "firm": {"id": firm.id},
+        "score": {
+            "url": "https://examplelegalgroup.com",
+            "score": 55,
+            "auto_accept": True,
+            "evidence": {"name_similarity_percent": 100, "city_match": True},
+        },
+    }
+    office = {"osm_url": "https://www.openstreetmap.org/node/2", "osm_element_type": "node", "osm_element_id": 2}
+
+    result = nys_source._save_osm_match(db_session, office, match)
+
+    domain = db_session.query(Domain).one()
+    crawl = db_session.query(CrawlJob).filter_by(job_type="crawl", domain_id=domain.id).one()
+    assert result == "accepted"
+    assert domain.verification_status == "verified"
+    assert crawl.status == "queued"
+
+
+def test_existing_domain_is_reused_and_crawl_job_is_not_duplicated(db_session):
+    from app.models import CrawlJob, Domain, Firm
+
+    firm = Firm(
+        name="Example Legal Group",
+        normalized_name="example legal group",
+        identity_key="test:example-legal-group-existing",
+        city="New York",
+        state="NY",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="examplelegalgroup.com",
+        registrable_domain="examplelegalgroup.com",
+        website_url="https://examplelegalgroup.com",
+        discovery_source="openstreetmap_geofabrik_ny",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.commit()
+    match = {
+        "firm": {"id": firm.id},
+        "score": {
+            "url": "https://examplelegalgroup.com/contact",
+            "score": 55,
+            "auto_accept": True,
+            "evidence": {"name_similarity_percent": 100, "city_match": True},
+        },
+    }
+    office = {"osm_url": "https://www.openstreetmap.org/node/3", "osm_element_type": "node", "osm_element_id": 3}
+
+    first = nys_source._save_osm_match(db_session, office, match)
+    second = nys_source._save_osm_match(db_session, office, match)
+    db_session.commit()
+
+    assert first == second == "existing"
+    assert db_session.query(Domain).filter_by(firm_id=firm.id).count() == 1
+    assert db_session.query(CrawlJob).filter_by(job_type="crawl", domain_id=domain.id).count() == 1
