@@ -25,7 +25,7 @@ The statewide website-enrichment source is the New York OSM PBF extract:
 
 The PBF is streamed with PyOsmium, filtering lawyer-office objects (notably `office=lawyer`) and examining contributed tags such as name, address, phone, website and contact fields.
 
-OSM is volunteer-contributed map data. It is incomplete, may be stale, may omit a website, and may include offices that do not map cleanly to a NYS company record. Matching is evidence-based and ambiguous matches are held for review.
+OSM is volunteer-contributed map data. It is incomplete, may be stale, may omit a website, and may include offices that do not map cleanly to a NYS company record. Matching is evidence-based: strong, unique matches are accepted automatically; weak and ambiguous matches are marked `auto_skipped` with their evidence and reason. No manual approval is required.
 
 The downloaded extract is under the Open Database License (ODbL). Preserve required attribution and assess ODbL obligations before redistributing derived databases or datasets. Review the dataset and source terms before commercial reuse.
 
@@ -51,7 +51,7 @@ The crawler should only visit accepted/verified firm domains and should:
 - honor transient failure/retry behavior rather than evade rate limits;
 - collect only publicly displayed professional business contact data.
 
-These controls are security and source-respect requirements, not optional performance details. Preserve or strengthen them when changing crawler code.
+These controls are security and source-respect requirements, not optional performance details. Preserve or strengthen them when changing crawler code. Do not lower automatic identity thresholds just to increase crawl volume.
 
 ## 5. Email data and validation semantics
 
@@ -67,6 +67,8 @@ There is no SMTP mailbox probing. A positive MX check means the domain advertise
 An email address may be shared by more than one firm. Preserve the source evidence for each firm association. Suppressed addresses must be excluded from the export.
 
 OSM may contain an `email` tag. Current enrichment metrics report whether such tags were seen, but that metric should not be interpreted as an email record stored in the application's `Email`/`EmailObservation` tables. Persisting OSM email tags would require an explicit implementation that stores source attribution and is covered by tests.
+
+Social-network profiles and common legal-directory sites are excluded from automatically discovered firm websites. Explicit website/domain columns supplied in an upload are treated as supplied sources; independently discovered candidates must pass the evidence rules.
 
 ## 6. Marketing and regulatory considerations
 
