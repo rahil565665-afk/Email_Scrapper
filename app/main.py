@@ -322,6 +322,7 @@ def stats(db:Session=Depends(get_db)):
         "source_imports":count(SourceImport),"firms":count(Firm),"domains":count(Domain),
         "verified_domains":db.scalar(select(func.count()).select_from(Domain).where(Domain.verification_status=="verified")) or 0,
         "pending_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="pending")) or 0,
+        "auto_skipped_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="auto_skipped")) or 0,
         "crawled_domains":db.scalar(select(func.count(func.distinct(Domain.id))).join(CrawlJob, CrawlJob.domain_id==Domain.id).where(CrawlJob.status=="completed",CrawlJob.job_type=="crawl")) or 0,
         "emails":count(Email),"observations":count(EmailObservation),"suppressed":count(SuppressionEntry),
         "jobs":grouped,"failed_jobs":grouped.get("failed",0),"pipeline_mode":pipeline_mode(db)
