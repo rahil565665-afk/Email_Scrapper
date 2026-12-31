@@ -11,7 +11,7 @@ from app.models import Firm,SourceImport,SourceRecord,Attorney,Domain,CrawlJob,u
 from app.normalize import build_identity_key,normalize_name,normalize_address,normalize_phone,normalize_state,normalize_zip,normalize_url,registrable_domain
 from app.nys_data import NYS_SOURCE_NAME, build_nys_firm_identity_key, canonicalize_nys_record, is_nys_office_record
 log=logging.getLogger(__name__)
-ALIASES={"firm_name":("firm_name","name","law_firm","company","business_name"),"attorney_name":("attorney_name","attorney","lawyer_name","lawyer"),"street_address":("street_address","address","office_address"),"phone_number":("phone_number","phone","telephone"),"bar_number":("bar_number","bar_registration_number","registration_number"),"website":("website","website_url","url"),"source_url":("source_url","record_url","profile_url")}
+ALIASES={"firm_name":("firm_name","name","law_firm","company","business_name"),"attorney_name":("attorney_name","attorney","lawyer_name","lawyer"),"street_address":("street_address","address","office_address"),"phone_number":("phone_number","phone","telephone"),"bar_number":("bar_number","bar_registration_number","registration_number"),"website":("website","website_url","website_domain","website domain","domain","domain_name","url"),"source_url":("source_url","record_url","profile_url")}
 def canonicalize(raw):
     lower={str(k).strip().casefold():v for k,v in raw.items()}; row=dict(raw)
     for key,aliases in ALIASES.items():
