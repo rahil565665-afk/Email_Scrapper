@@ -97,3 +97,35 @@ def test_osm_pbf_download_resumes_after_interrupted_connection(monkeypatch, tmp_
     assert destination.read_bytes() == b"abcdefghij"
     assert len(requests) == 2
     assert requests[1].headers["Range"] == "bytes=5-"
+
+def test_ambiguous_osm_firm_matches_both_require_manual_review():
+    firms = [
+        {
+            "id": firm_id,
+            "name": "Smith Law Group LLP",
+            "normalized_name": "smith law group",
+            "city": "New York",
+            "state": "NY",
+            "address": "100 Main Street",
+            "phone": "2125550100",
+        }
+        for firm_id in (1, 2)
+    ]
+    office = {
+        "name": "Smith Law Group LLP",
+        "city": "New York",
+        "state": "NY",
+        "address": "100 Main Street",
+        "phone": "2125550100",
+        "website": "https://smithlaw.example",
+    }
+
+    ranked = nys_source._rank_firm_matches(
+        office,
+        {"smith law group": firms},
+        {"new york": firms},
+    )
+
+    assert len(ranked) == 2
+    assert ranked[0]["score"]["score"] == ranked[1]["score"]["score"]
+    assert all(not item["score"]["auto_accept"] for item in ranked)
