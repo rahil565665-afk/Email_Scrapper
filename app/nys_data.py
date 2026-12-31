@@ -17,7 +17,7 @@ NYS_DATASET_LANDING_URL = "https://data.ny.gov/d/eqw2-r5nb"
 NYS_SODA_URL = "https://data.ny.gov/resource/eqw2-r5nb.csv"
 NYS_OSM_PBF_URL = "https://download.geofabrik.de/north-america/us/new-york-latest.osm.pbf"
 NYS_OSM_ATTRIBUTION_URL = "https://www.openstreetmap.org/copyright"
-NYS_GEOfABRIK_PAGE = "https://download.geofabrik.de/north-america/us/new-york.html"
+NYS_GEOFABRIK_PAGE = "https://download.geofabrik.de/north-america/us/new-york.html"
 
 
 def normalized_column_name(value: object) -> str:
