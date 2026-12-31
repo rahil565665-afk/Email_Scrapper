@@ -9,7 +9,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import get_db
-from app.ingestion import create_import
+from app.ingestion import create_import, enqueue
+from app.nys_data import NYS_DATASET_LANDING_URL, NYS_OSM_PBF_URL, NYS_SOURCE_NAME
 from app.jobs import pipeline_mode, set_pipeline_mode, retry_failed_jobs
 from app.models import (Firm, Domain, DomainCandidate, CrawlJob, Email, EmailObservation,
                         SuppressionEntry, SourceImport, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
@@ -209,6 +210,82 @@ async def upload_import(file:UploadFile=File(...),source_name:str=Form("user_upl
     except Exception:
         target.unlink(missing_ok=True)
         raise
+
+@app.post("/api/sources/new-york",dependencies=[Depends(require_admin)])
+def start_new_york_public_data_import(db:Session=Depends(get_db)):
+    """Seed firm records from the official NYS attorney roll, then match OSM websites."""
+    _require_import_pipeline(db)
+
+    active_statuses = ("downloading", "queued", "processing", "enriching")
+    active_import = db.scalar(
+        select(SourceImport)
+        .where(SourceImport.source_name == NYS_SOURCE_NAME, SourceImport.status.in_(active_statuses))
+        .order_by(SourceImport.id.desc())
+        .limit(1)
+    )
+    if active_import:
+        raise HTTPException(
+            409,
+            f"New York public-data import {active_import.id} is already {active_import.status}.",
+        )
+
+    active_job = db.scalar(
+        select(CrawlJob.id)
+        .join(SourceImport, CrawlJob.source_import_id == SourceImport.id)
+        .where(
+            SourceImport.source_name == NYS_SOURCE_NAME,
+            CrawlJob.job_type.in_(("nys_download", "import", "nys_osm_enrich")),
+            CrawlJob.status.in_(("queued", "running", "retryable")),
+        )
+        .limit(1)
+    )
+    if active_job:
+        raise HTTPException(409, "A New York public-data job is already queued or running.")
+
+    file_path = IMPORT_DIR / f"nys_attorney_registrations_{uuid.uuid4().hex}.csv"
+    source_import = SourceImport(
+        source_name=NYS_SOURCE_NAME,
+        file_name="NYS Attorney Registrations — New York offices.csv",
+        file_path=file_path.as_posix(),
+        file_format="csv",
+        status="downloading",
+    )
+    db.add(source_import)
+    db.flush()
+    enqueue(
+        db,
+        f"nys-download:{source_import.id}",
+        "nys_download",
+        source_import_id=source_import.id,
+        priority=100,
+    )
+    db.add(
+        AuditEvent(
+            event_type="nys_public_data_import_started",
+            entity_id=str(source_import.id),
+            details={
+                "dataset_id": "eqw2-r5nb",
+                "dataset_url": NYS_DATASET_LANDING_URL,
+                "osm_pbf_url": settings.nys_osm_pbf_url or NYS_OSM_PBF_URL,
+                "scope": "records with a named company and New York office address",
+            },
+        )
+    )
+    db.commit()
+    db.refresh(source_import)
+    return {
+        "import_id": source_import.id,
+        "status": source_import.status,
+        "dataset": "NYS Attorney Registrations",
+        "dataset_url": NYS_DATASET_LANDING_URL,
+        "osm_source_url": settings.nys_osm_pbf_url or NYS_OSM_PBF_URL,
+        "message": (
+            "The official attorney-registration CSV is queued for download. "
+            "After firms are grouped, the worker downloads the New York OSM extract, "
+            "matches official websites, and queues verified sites for crawling."
+        ),
+    }
+
 
 @app.get("/api/stats",dependencies=[Depends(require_admin)])
 def stats(db:Session=Depends(get_db)):
