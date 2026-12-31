@@ -78,7 +78,7 @@ def test_osm_pbf_download_resumes_after_interrupted_connection(monkeypatch, tmp_
         return httpx.Response(
             206,
             headers={"Content-Length": "5", "Content-Range": "bytes 5-9/10"},
-            content=b"fghij",
+            stream=httpx.ByteStream(b"fghij"),
             request=request,
         )
 
