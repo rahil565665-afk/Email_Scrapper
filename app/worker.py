@@ -62,13 +62,17 @@ def process_job(db,job):
                 firm_id=firm.id,
                 registrable_domain=match["domain"],
             ).one_or_none()
+            can_crawl = bool(domain is not None or match["auto_accept"])
+            decision = "reused_existing_domain" if domain is not None else (
+                "accepted" if can_crawl else "auto_skipped"
+            )
             evidence = {
                 **match["evidence"],
-                "automatic_decision": "accepted" if match["auto_accept"] else "auto_skipped",
+                "automatic_decision": decision,
                 "automatic_decision_reason": match.get("auto_skip_reason"),
             }
 
-            if match["auto_accept"]:
+            if can_crawl:
                 if domain is None:
                     domain = Domain(
                         firm_id=firm.id,
@@ -106,7 +110,7 @@ def process_job(db,job):
                     )
                     db.add(candidate)
                 else:
-                    candidate.confidence_score = match["score"]
+                    candidate.confidence_score = max(candidate.confidence_score, match["score"])
                     candidate.evidence = evidence
                     candidate.review_status = "accepted"
                     candidate.reviewed_at = utcnow()
