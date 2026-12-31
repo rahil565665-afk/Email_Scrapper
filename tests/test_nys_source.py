@@ -31,9 +31,10 @@ def test_nys_csv_downloader_paginates_and_removes_duplicate_headers(monkeypatch,
         return httpx.Response(200, text=pages[offset], request=request)
 
     transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
 
     def client_factory(**kwargs):
-        return httpx.Client(transport=transport, **kwargs)
+        return real_client(transport=transport, **kwargs)
 
     monkeypatch.setattr(nys_source.httpx, "Client", client_factory)
     destination = tmp_path / "nys.csv"
