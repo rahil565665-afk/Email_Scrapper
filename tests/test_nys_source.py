@@ -27,7 +27,8 @@ def test_nys_csv_downloader_paginates_and_removes_duplicate_headers(monkeypatch,
     }
 
     def handler(request):
-        offset = int(parse_qs(request.url.query).get("$offset", ["0"])[0])
+        query = request.url.query.decode() if isinstance(request.url.query, bytes) else request.url.query
+        offset = int(parse_qs(query).get("$offset", ["0"])[0])
         return httpx.Response(200, text=pages[offset], request=request)
 
     transport = httpx.MockTransport(handler)
