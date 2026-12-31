@@ -173,18 +173,29 @@ def _persist_nys_batch(db, imp, batch):
         if attorney_name and bar_number:
             attorney_candidates.append(
                 {
+                    "row_number": rowno,
                     "firm_id": firm_id,
                     "name": attorney_name,
                     "bar_number": bar_number,
                     "state": "NY",
-                    "source_record_id": None,
                 }
             )
 
     # Source records are retained for row-level provenance. Bulk execution avoids
     # issuing several SELECT/INSERT round trips for each of the 400k+ attorneys.
+    source_record_id_by_row: dict[int, int] = {}
     if source_records:
         db.execute(insert(SourceRecord), source_records)
+        row_numbers = [item["row_number"] for item in source_records]
+        source_record_id_by_row = {
+            row_number: source_record_id
+            for source_record_id, row_number in db.execute(
+                select(SourceRecord.id, SourceRecord.row_number).where(
+                    SourceRecord.source_import_id == imp.id,
+                    SourceRecord.row_number.in_(row_numbers),
+                )
+            ).all()
+        }
 
     new_attorneys = []
     if attorney_candidates:
@@ -200,8 +211,15 @@ def _persist_nys_batch(db, imp, batch):
         )
         seen = set(existing_attorneys)
         for item in attorney_candidates:
+            row_number = item.pop("row_number")
             key = (item["firm_id"], item["bar_number"])
             if key not in seen:
+                source_record_id = source_record_id_by_row.get(row_number)
+                if source_record_id is None:
+                    raise RuntimeError(
+                        f"Missing NYS source-record provenance for CSV row {row_number}."
+                    )
+                item["source_record_id"] = source_record_id
                 new_attorneys.append(item)
                 seen.add(key)
         if new_attorneys:
