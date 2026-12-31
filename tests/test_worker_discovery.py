@@ -48,7 +48,7 @@ def test_generic_discovery_skips_weak_candidate_without_manual_review(db_session
         "auto_accept": False,
         "auto_skip_reason": "insufficient_identity_evidence",
     }
-    monkeypatch.setattr(worker, "discover_candidates", lambda _firm_info: [(match, "test_provider)])
+    monkeypatch.setattr(worker, "discover_candidates", lambda _firm_info: [(match, "test_provider")])
 
     result = worker.process_job(db_session, SimpleNamespace(job_type="discover", firm_id=firm.id))
 
