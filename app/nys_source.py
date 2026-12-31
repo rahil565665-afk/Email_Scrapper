@@ -460,6 +460,12 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         "source_url": NYS_OSM_ATTRIBUTION_URL,
     }
 
+    candidate = db.scalar(
+        select(DomainCandidate).where(
+            DomainCandidate.firm_id == firm["id"],
+            DomainCandidate.candidate_url == website,
+        )
+    )
     existing_domain = db.scalar(
         select(Domain).where(
             Domain.firm_id == firm["id"],
@@ -467,6 +473,9 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         )
     )
     if existing_domain:
+        if candidate is not None and candidate.review_status == "pending":
+            candidate.review_status = "accepted"
+            candidate.reviewed_at = utcnow()
         return "existing"
 
     if score["auto_accept"]:
@@ -482,6 +491,9 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         )
         db.add(domain)
         db.flush()
+        if candidate is not None and candidate.review_status == "pending":
+            candidate.review_status = "accepted"
+            candidate.reviewed_at = utcnow()
         enqueue(
             db,
             f"crawl:{domain.id}",
@@ -492,12 +504,6 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         )
         return "accepted"
 
-    candidate = db.scalar(
-        select(DomainCandidate).where(
-            DomainCandidate.firm_id == firm["id"],
-            DomainCandidate.candidate_url == website,
-        )
-    )
     if candidate is None:
         db.add(
             DomainCandidate(
