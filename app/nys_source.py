@@ -616,6 +616,9 @@ def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
         candidate.evidence = skipped_evidence
         candidate.review_status = "auto_skipped"
         candidate.reviewed_at = utcnow()
+    # Make the candidate visible to later matches in this transaction; the
+    # worker's SessionLocal factory disables autoflush.
+    db.flush()
     return "auto_skipped_ambiguous" if skip_reason == "ambiguous_top_matches" else "auto_skipped_low_confidence"
 
 
