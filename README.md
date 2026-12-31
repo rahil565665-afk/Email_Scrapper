@@ -6,6 +6,20 @@ The supported full-processing deployment is **Docker Compose on a local computer
 
 Designed to process 100,000+ firm records with streaming imports, indexed PostgreSQL lookups, bounded batches, durable jobs, lease recovery, and horizontally scalable workers. This is a capacity target, not a promise of 100,000 discovered emails. Actual results depend on source coverage, website availability, and published contact information.
 
+
+
+## Engineering documentation
+
+The README is the operator quick-start. The following documents provide the deeper context needed to maintain and safely extend the system:
+
+- [AI handover](docs/AI_HANDOFF.md) — project goal, branch/PR context, known state, limitations, and recommended takeover steps.
+- [Architecture and code map](docs/ARCHITECTURE.md) — services, data flow, database entities, durable jobs, crawler behavior, and module responsibilities.
+- [Development and testing](docs/DEVELOPMENT.md) — Python setup, test commands, Docker smoke tests, database migrations, and safe change process.
+- [Operations runbook](docs/OPERATIONS_RUNBOOK.md) — local startup, NYS import/enrichment, monitoring, review, CSV export, and recovery.
+- [Data sources and responsible use](docs/DATA_SOURCES_AND_COMPLIANCE.md) — source coverage, provenance, OSM licensing context, crawler rules, and email-validation limits.
+- [Project history](docs/PROJECT_HISTORY.md) — major implementation milestones and stacked pull-request structure.
+- [Contributor/AI instructions](AGENTS.md) — repository invariants and data-protection rules for future coding agents.
+
 ## Features
 
 - CSV, JSON array, JSON Lines, and single-object JSON ingestion with provenance.
