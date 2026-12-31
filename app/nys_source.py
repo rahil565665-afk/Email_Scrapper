@@ -181,37 +181,147 @@ def queue_nys_registration_import(db, import_id: int) -> dict[str, int]:
         raise
 
 
+def _parse_content_range(value: str | None, expected_start: int) -> int:
+    """Validate a byte Content-Range header and return the complete object size."""
+    import re
+
+    match = re.fullmatch(r"bytes (\\d+)-(\\d+)/(\\d+)", (value or "").strip())
+    if not match:
+        raise ValueError(f"Invalid or missing HTTP Content-Range: {value!r}")
+    start, end, total = (int(part) for part in match.groups())
+    if start != expected_start or end < start or total <= end:
+        raise ValueError(
+            f"Unexpected HTTP Content-Range {value!r}; expected it to start at byte {expected_start}."
+        )
+    return total
+
+
+OSM_DOWNLOAD_MAX_ATTEMPTS = 8
+OSM_DOWNLOAD_RETRY_BASE_SECONDS = 5
+MIN_OSM_BYTES = 1_000_000
+
+
 def download_nys_osm_pbf(destination: str | Path) -> Path:
-    """Download the public New York regional OSM PBF extract from Geofabrik."""
+    """Download the New York OSM PBF, resuming an interrupted HTTP Range download."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() and destination.stat().st_size > 1_000_000:
+    if destination.exists() and destination.stat().st_size > MIN_OSM_BYTES:
         return destination
 
     partial = destination.with_name(destination.name + ".part")
-    partial.unlink(missing_ok=True)
     timeout = httpx.Timeout(120.0, connect=30.0, read=300.0)
-    headers = {"User-Agent": _user_agent(), "Accept": "application/octet-stream"}
-    size = 0
-    try:
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as client:
-            with client.stream("GET", settings.nys_osm_pbf_url or NYS_OSM_PBF_URL) as response:
-                response.raise_for_status()
-                with partial.open("wb") as output:
-                    for chunk in response.iter_bytes(1024 * 1024):
-                        size += len(chunk)
-                        if size > MAX_OSM_BYTES:
-                            raise RuntimeError("New York OSM extract exceeded the 2 GB safety limit.")
-                        output.write(chunk)
-        if size < 1_000_000:
-            raise RuntimeError("The downloaded New York OSM extract is unexpectedly small.")
-        os.replace(partial, destination)
-        log.info("Downloaded New York OSM PBF: %.1f MB", size / (1024 * 1024))
-        return destination
-    except Exception:
-        partial.unlink(missing_ok=True)
-        raise
+    base_headers = {"User-Agent": _user_agent(), "Accept": "application/octet-stream"}
+    url = settings.nys_osm_pbf_url or NYS_OSM_PBF_URL
 
+    with httpx.Client(timeout=timeout, follow_redirects=True, headers=base_headers) as client:
+        for attempt in range(OSM_DOWNLOAD_MAX_ATTEMPTS):
+            offset = partial.stat().st_size if partial.exists() else 0
+            if offset > MAX_OSM_BYTES:
+                partial.unlink(missing_ok=True)
+                raise RuntimeError("Partial New York OSM extract exceeded the 2 GB safety limit.")
+
+            request_headers = {"Range": f"bytes={offset}-"} if offset else {}
+            if offset:
+                log.info(
+                    "Resuming New York OSM PBF download at %.1f MB (attempt %s/%s)",
+                    offset / (1024 * 1024),
+                    attempt + 1,
+                    OSM_DOWNLOAD_MAX_ATTEMPTS,
+                )
+            else:
+                log.info(
+                    "Starting New York OSM PBF download (attempt %s/%s)",
+                    attempt + 1,
+                    OSM_DOWNLOAD_MAX_ATTEMPTS,
+                )
+
+            try:
+                with client.stream("GET", url, headers=request_headers) as response:
+                    if response.status_code == 429 or response.status_code >= 500:
+                        response.raise_for_status()
+                    response.raise_for_status()
+
+                    if response.status_code == 206:
+                        expected_total = _parse_content_range(
+                            response.headers.get("Content-Range"), offset
+                        )
+                        append = offset > 0
+                        mode = "ab" if append else "wb"
+                    elif response.status_code == 200:
+                        # Some mirrors ignore Range. A full 200 response must replace,
+                        # never append to, the partial file.
+                        if offset:
+                            log.warning(
+                                "OSM server did not honor Range; restarting the file from byte zero."
+                            )
+                        expected_total = int(response.headers["Content-Length"]) if response.headers.get("Content-Length") else None
+                        mode = "wb"
+                    else:
+                        raise RuntimeError(
+                            f"Unexpected OSM download HTTP status: {response.status_code}"
+                        )
+
+                    size = offset if mode == "ab" else 0
+                    with partial.open(mode) as output:
+                        for chunk in response.iter_bytes(1024 * 1024):
+                            size += len(chunk)
+                            if size > MAX_OSM_BYTES:
+                                partial.unlink(missing_ok=True)
+                                raise RuntimeError(
+                                    "New York OSM extract exceeded the 2 GB safety limit."
+                                )
+                            output.write(chunk)
+                        output.flush()
+                        os.fsync(output.fileno())
+
+                actual_size = partial.stat().st_size
+                if expected_total is not None and actual_size != expected_total:
+                    raise httpx.RemoteProtocolError(
+                        f"Incomplete OSM download: received {actual_size} of {expected_total} bytes."
+                    )
+                if actual_size < MIN_OSM_BYTES:
+                    raise RuntimeError(
+                        "The downloaded New York OSM extract is unexpectedly small."
+                    )
+
+                os.replace(partial, destination)
+                log.info(
+                    "Downloaded New York OSM PBF: %.1f MB",
+                    actual_size / (1024 * 1024),
+                )
+                return destination
+
+            except httpx.HTTPStatusError as exc:
+                retryable_status = (
+                    exc.response.status_code == 429 or exc.response.status_code >= 500
+                )
+                if not retryable_status or attempt + 1 >= OSM_DOWNLOAD_MAX_ATTEMPTS:
+                    raise
+                delay = _retry_after(exc.response)
+                log.warning(
+                    "OSM server returned HTTP %s; retrying in %.1f seconds.",
+                    exc.response.status_code,
+                    delay,
+                )
+                time.sleep(delay)
+            except httpx.TransportError as exc:
+                if attempt + 1 >= OSM_DOWNLOAD_MAX_ATTEMPTS:
+                    log.exception(
+                        "OSM download failed after %s attempts; keeping the partial file for a later retry.",
+                        OSM_DOWNLOAD_MAX_ATTEMPTS,
+                    )
+                    raise
+                delay = min(OSM_DOWNLOAD_RETRY_BASE_SECONDS * (2 ** attempt), 60)
+                saved_size = partial.stat().st_size if partial.exists() else 0
+                log.warning(
+                    "OSM download interrupted (%s). Keeping %.1f MB and retrying in %s seconds.",
+                    exc,
+                    saved_size / (1024 * 1024),
+                    delay,
+                )
+                time.sleep(delay)
+
+    raise RuntimeError("OSM download ended without producing a complete file.")
 
 def scan_osm_law_offices(pbf_path: str | Path, callback: Callable[[dict[str, Any]], None]) -> int:
     """Stream office=lawyer objects from a PBF without loading the extract into memory."""
