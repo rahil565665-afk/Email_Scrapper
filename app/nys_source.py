@@ -1,0 +1,478 @@
+"""Download and enrich NYS attorney registrations using the public NY OSM extract."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import logging
+import os
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+from rapidfuzz import fuzz, process
+from sqlalchemy import select
+
+from app.config import settings
+from app.discovery import score_domain_candidate
+from app.models import Domain, DomainCandidate, Firm, SourceImport
+from app.normalize import normalize_name, normalize_state, normalize_url, registrable_domain
+from app.nys_data import (
+    NYS_DATASET_LANDING_URL,
+    NYS_OSM_ATTRIBUTION_URL,
+    NYS_OSM_PBF_URL,
+    NYS_SOURCE_NAME,
+    NYS_SODA_URL,
+    extract_osm_law_office,
+)
+
+log = logging.getLogger("email_scrapper.nys_source")
+PAGE_SIZE = 50_000
+MAX_NYS_ROWS = 1_000_000
+MAX_OSM_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _user_agent() -> str:
+    return settings.crawl_user_agent
+
+
+def _retry_after(response: httpx.Response) -> float:
+    value = response.headers.get("Retry-After", "")
+    try:
+        return max(1.0, min(float(value), 120.0))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def download_nys_registration_csv(destination: str | Path) -> dict[str, int]:
+    """Download the official Socrata CSV in bounded pages and atomically publish it."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_name(destination.name + ".part")
+    partial.unlink(missing_ok=True)
+    headers = {"User-Agent": _user_agent(), "Accept": "text/csv"}
+    if settings.nys_soda_app_token:
+        headers["X-App-Token"] = settings.nys_soda_app_token
+
+    normalized_header: list[str] | None = None
+    total_rows = 0
+    pages = 0
+    timeout = httpx.Timeout(120.0, connect=20.0)
+
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as client:
+            with partial.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.writer(output)
+                offset = 0
+                while True:
+                    response: httpx.Response | None = None
+                    for attempt in range(5):
+                        try:
+                            response = client.get(
+                                NYS_SODA_URL,
+                                params={
+                                    "$limit": PAGE_SIZE,
+                                    "$offset": offset,
+                                    "$order": "registration_number",
+                                },
+                            )
+                            if response.status_code == 429 or response.status_code >= 500:
+                                delay = _retry_after(response)
+                                if attempt == 4:
+                                    response.raise_for_status()
+                                time.sleep(delay)
+                                continue
+                            response.raise_for_status()
+                            break
+                        except httpx.HTTPError:
+                            if attempt == 4:
+                                raise
+                            time.sleep(min(2 ** attempt, 20))
+                    if response is None:
+                        raise RuntimeError("New York Open Data returned no response.")
+
+                    reader = csv.reader(io.StringIO(response.text))
+                    header = next(reader, None)
+                    if not header:
+                        if offset == 0:
+                            raise RuntimeError("The New York dataset returned an empty CSV.")
+                        break
+
+                    page_header = [
+                        str(value).strip().lstrip("\ufeff").casefold().replace(" ", "_")
+                        for value in header
+                    ]
+                    required = {
+                        "registration_number",
+                        "first_name",
+                        "last_name",
+                        "company_name",
+                        "city",
+                        "state",
+                    }
+                    missing = required.difference(page_header)
+                    if missing:
+                        raise RuntimeError(
+                            "The NYS dataset schema changed; missing expected columns: "
+                            + ", ".join(sorted(missing))
+                        )
+                    if normalized_header is None:
+                        normalized_header = page_header
+                        writer.writerow(header)
+                    elif normalized_header != page_header:
+                        raise RuntimeError("NYS CSV columns changed between download pages.")
+
+                    page_rows = 0
+                    for row in reader:
+                        if not row:
+                            continue
+                        writer.writerow(row)
+                        page_rows += 1
+                    output.flush()
+                    pages += 1
+                    total_rows += page_rows
+                    log.info(
+                        "Downloaded NYS attorney registration page %s: %s rows (total %s)",
+                        pages,
+                        page_rows,
+                        total_rows,
+                    )
+                    if total_rows > MAX_NYS_ROWS:
+                        raise RuntimeError("NYS download exceeded the configured safety row limit.")
+                    if page_rows < PAGE_SIZE:
+                        break
+                    offset += page_rows
+
+        if total_rows == 0 or normalized_header is None:
+            raise RuntimeError("The official NYS dataset contained no attorney registration rows.")
+        os.replace(partial, destination)
+        return {"rows": total_rows, "pages": pages}
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def queue_nys_registration_import(db, import_id: int) -> dict[str, int]:
+    """Download the official NYS dataset, then enqueue its normal resumable import job."""
+    from app.ingestion import enqueue
+
+    source_import = db.get(SourceImport, import_id)
+    if source_import is None:
+        raise ValueError(f"NYS source import {import_id} does not exist.")
+    try:
+        result = download_nys_registration_csv(source_import.file_path)
+        source_import.status = "queued"
+        source_import.error_message = None
+        db.commit()
+        enqueue(
+            db,
+            f"import:{source_import.id}",
+            "import",
+            source_import_id=source_import.id,
+            priority=70,
+        )
+        db.commit()
+        return result
+    except Exception as exc:
+        db.rollback()
+        source_import = db.get(SourceImport, import_id)
+        if source_import is not None:
+            source_import.status = "failed"
+            source_import.error_message = str(exc)[:2000]
+            db.commit()
+        raise
+
+
+def download_nys_osm_pbf(destination: str | Path) -> Path:
+    """Download the public New York regional OSM PBF extract from Geofabrik."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() and destination.stat().st_size > 1_000_000:
+        return destination
+
+    partial = destination.with_name(destination.name + ".part")
+    partial.unlink(missing_ok=True)
+    timeout = httpx.Timeout(120.0, connect=30.0, read=300.0)
+    headers = {"User-Agent": _user_agent(), "Accept": "application/octet-stream"}
+    size = 0
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as client:
+            with client.stream("GET", settings.nys_osm_pbf_url or NYS_OSM_PBF_URL) as response:
+                response.raise_for_status()
+                with partial.open("wb") as output:
+                    for chunk in response.iter_bytes(1024 * 1024):
+                        size += len(chunk)
+                        if size > MAX_OSM_BYTES:
+                            raise RuntimeError("New York OSM extract exceeded the 2 GB safety limit.")
+                        output.write(chunk)
+        if size < 1_000_000:
+            raise RuntimeError("The downloaded New York OSM extract is unexpectedly small.")
+        os.replace(partial, destination)
+        log.info("Downloaded New York OSM PBF: %.1f MB", size / (1024 * 1024))
+        return destination
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def scan_osm_law_offices(pbf_path: str | Path, callback: Callable[[dict[str, Any]], None]) -> int:
+    """Stream office=lawyer objects from a PBF without loading the extract into memory."""
+    try:
+        import osmium
+    except ImportError as exc:
+        raise RuntimeError(
+            "OSM enrichment needs PyOsmium. Rebuild the Docker image with "
+            "the pinned 'osmium' dependency from requirements.txt."
+        ) from exc
+
+    class LawyerOfficeHandler(osmium.SimpleHandler):
+        def __init__(self, on_record: Callable[[dict[str, Any]], None]):
+            super().__init__()
+            self.on_record = on_record
+            self.count = 0
+
+        def _handle(self, obj: Any, element_type: str) -> None:
+            tags = {tag.k: tag.v for tag in obj.tags}
+            record = extract_osm_law_office(tags, element_type, obj.id)
+            if record:
+                self.count += 1
+                self.on_record(record)
+
+        def node(self, obj: Any) -> None:
+            self._handle(obj, "node")
+
+        def way(self, obj: Any) -> None:
+            self._handle(obj, "way")
+
+        def relation(self, obj: Any) -> None:
+            self._handle(obj, "relation")
+
+    handler = LawyerOfficeHandler(callback)
+    handler.apply_file(str(pbf_path), locations=False)
+    return handler.count
+
+
+def _load_ny_firm_index(db) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    by_city: dict[str, list[dict[str, Any]]] = {}
+    statement = (
+        select(Firm.id, Firm.name, Firm.normalized_name, Firm.city, Firm.state, Firm.address, Firm.phone)
+        .where(Firm.state == "NY")
+    )
+    result = db.execute(statement.execution_options(stream_results=True)).yield_per(2000)
+    for row in result:
+        item = {
+            "id": row.id,
+            "name": row.name,
+            "normalized_name": row.normalized_name or normalize_name(row.name),
+            "city": row.city,
+            "state": row.state,
+            "address": row.address,
+            "phone": row.phone,
+        }
+        name_key = normalize_name(item["name"])
+        city_key = normalize_name(item["city"])
+        if name_key:
+            by_name.setdefault(name_key, []).append(item)
+        if city_key:
+            by_city.setdefault(city_key, []).append(item)
+    return by_name, by_city
+
+
+def _rank_firm_matches(
+    office: dict[str, Any],
+    by_name: dict[str, list[dict[str, Any]]],
+    by_city: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    name_key = normalize_name(office.get("name"))
+    if not name_key or not office.get("website"):
+        return []
+
+    exact = by_name.get(name_key, [])
+    pool = exact
+    city_key = normalize_name(office.get("city"))
+    if not pool and city_key:
+        city_firms = by_city.get(city_key, [])
+        if city_firms:
+            choices = [item["normalized_name"] for item in city_firms]
+            hits = process.extract(
+                name_key,
+                choices,
+                scorer=fuzz.token_set_ratio,
+                limit=5,
+                score_cutoff=80,
+            )
+            pool = [city_firms[index] for _match, _score, index in hits]
+
+    ranked: list[dict[str, Any]] = []
+    for firm in pool:
+        score = score_domain_candidate(
+            firm,
+            {
+                "name": office.get("name"),
+                "city": office.get("city"),
+                "state": office.get("state") or "NY",
+                "address": office.get("address"),
+                "phone": office.get("phone"),
+                "website": office.get("website"),
+            },
+        )
+        if score and score["score"] >= 50:
+            ranked.append({"firm": firm, "score": score})
+    ranked.sort(key=lambda item: item["score"]["score"], reverse=True)
+
+    if len(ranked) > 1 and ranked[0]["score"]["score"] - ranked[1]["score"]["score"] < 8:
+        ranked[0]["score"]["auto_accept"] = False
+    return ranked[:2]
+
+
+def _save_osm_match(db, office: dict[str, Any], match: dict[str, Any]) -> str:
+    from app.ingestion import enqueue
+
+    firm = match["firm"]
+    score = match["score"]
+    website = normalize_url(score["url"])
+    if not website:
+        return "ignored"
+    domain_name = registrable_domain(website)
+    evidence = {
+        **score["evidence"],
+        "osm_element_url": office["osm_url"],
+        "osm_element_type": office["osm_element_type"],
+        "osm_element_id": office["osm_element_id"],
+        "source_dataset": "Geofabrik New York OpenStreetMap extract",
+        "source_url": NYS_OSM_ATTRIBUTION_URL,
+    }
+
+    existing_domain = db.scalar(
+        select(Domain).where(
+            Domain.firm_id == firm["id"],
+            Domain.registrable_domain == domain_name,
+        )
+    )
+    if existing_domain:
+        return "existing"
+
+    if score["auto_accept"]:
+        domain = Domain(
+            firm_id=firm["id"],
+            domain=domain_name,
+            registrable_domain=domain_name,
+            website_url=website,
+            discovery_source="openstreetmap_geofabrik_ny",
+            confidence_score=score["score"],
+            verification_status="verified",
+            verification_evidence=evidence,
+        )
+        db.add(domain)
+        db.flush()
+        enqueue(
+            db,
+            f"crawl:{domain.id}",
+            "crawl",
+            firm_id=firm["id"],
+            domain_id=domain.id,
+            priority=80,
+        )
+        return "accepted"
+
+    candidate = db.scalar(
+        select(DomainCandidate).where(
+            DomainCandidate.firm_id == firm["id"],
+            DomainCandidate.candidate_url == website,
+        )
+    )
+    if candidate is None:
+        db.add(
+            DomainCandidate(
+                firm_id=firm["id"],
+                candidate_url=website,
+                source="openstreetmap_geofabrik_ny",
+                confidence_score=score["score"],
+                evidence=evidence,
+                review_status="pending",
+            )
+        )
+    elif candidate.review_status == "pending" and score["score"] > candidate.confidence_score:
+        candidate.confidence_score = score["score"]
+        candidate.evidence = evidence
+    return "review"
+
+
+def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
+    """Match NY-office attorney/company records to the public New York OSM extract."""
+    try:
+        import osmium  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "The NYS attorney import completed, but website enrichment requires PyOsmium. "
+            "Rebuild the app image after pulling the NYS open-data branch."
+        ) from exc
+
+    source_import = db.get(SourceImport, source_import_id)
+    if source_import is None:
+        raise ValueError(f"NYS source import {source_import_id} does not exist.")
+
+    pbf_path = Path(settings.import_dir) / f"nys_osm_{source_import_id}.osm.pbf"
+    source_import.status = "enriching"
+    source_import.error_message = None
+    db.commit()
+
+    by_name, by_city = _load_ny_firm_index(db)
+    if not by_name:
+        source_import.status = "completed"
+        db.commit()
+        return {"osm_law_offices": 0, "matched": 0, "domains_accepted": 0, "review_candidates": 0}
+
+    totals = {"osm_law_offices": 0, "matched": 0, "domains_accepted": 0, "review_candidates": 0}
+    since_commit = 0
+
+    def process_office(office: dict[str, Any]) -> None:
+        nonlocal since_commit
+        if normalize_state(office.get("state") or "NY") != "NY":
+            return
+        website = normalize_url(office.get("website"))
+        if not website:
+            return
+        office["website"] = website
+        matches = _rank_firm_matches(office, by_name, by_city)
+        if not matches:
+            return
+        totals["matched"] += 1
+        for match in matches:
+            outcome = _save_osm_match(db, office, match)
+            if outcome == "accepted":
+                totals["domains_accepted"] += 1
+            elif outcome == "review":
+                totals["review_candidates"] += 1
+        since_commit += 1
+        if since_commit >= 50:
+            db.commit()
+            since_commit = 0
+
+    try:
+        if not pbf_path.exists():
+            download_nys_osm_pbf(pbf_path)
+        totals["osm_law_offices"] = scan_osm_law_offices(pbf_path, process_office)
+        db.commit()
+        source_import = db.get(SourceImport, source_import_id)
+        if source_import is not None:
+            source_import.status = "completed"
+            source_import.error_message = None
+            db.commit()
+        log.info("NYS OpenStreetMap enrichment finished: %s", totals)
+        return totals
+    except Exception as exc:
+        db.rollback()
+        source_import = db.get(SourceImport, source_import_id)
+        if source_import is not None:
+            source_import.status = "enrichment_failed"
+            source_import.error_message = str(exc)[:2000]
+            db.commit()
+        raise
+    finally:
+        # Keep a complete PBF after a failed run so a retry does not download it
+        # again; remove it after a successful parse to conserve persistent storage.
+        if source_import is not None and source_import.status == "completed":
+            pbf_path.unlink(missing_ok=True)
