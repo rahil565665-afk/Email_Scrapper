@@ -1,0 +1,47 @@
+import csv
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import httpx
+
+from app import nys_source
+
+
+def test_nys_csv_downloader_paginates_and_removes_duplicate_headers(monkeypatch, tmp_path):
+    monkeypatch.setattr(nys_source, "PAGE_SIZE", 2)
+
+    pages = {
+        0: (
+            "registration_number,first_name,middle_name,last_name,suffix,company_name,street_1,street_2,"
+            "city,state,zip,zip_plus_four,country,county,phone_number,year_admitted,"
+            "judicial_department_of_admission,law_school,status,next_registration\n"
+            "1000001,ALEX,,SMITH,,SMITH LLP,100 MAIN ST,,NEW YORK,NY,10001,,USA,New York,2125550100,2001,1,LAW SCHOOL,Currently registered,Jan 2027\n"
+            "1000002,JAMIE,,JONES,,SMITH LLP,100 MAIN ST,,NEW YORK,NY,10001,,USA,New York,2125550100,2002,1,LAW SCHOOL,Currently registered,Jan 2027\n"
+        ),
+        2: (
+            "registration_number,first_name,middle_name,last_name,suffix,company_name,street_1,street_2,"
+            "city,state,zip,zip_plus_four,country,county,phone_number,year_admitted,"
+            "judicial_department_of_admission,law_school,status,next_registration\n"
+            "1000003,TAYLOR,,BROWN,,BROWN LLP,20 BROADWAY,,NEW YORK,NY,10002,,USA,New York,2125550200,2003,1,LAW SCHOOL,Currently registered,Jan 2027\n"
+        ),
+    }
+
+    def handler(request):
+        offset = int(parse_qs(request.url.query).get("$offset", ["0"])[0])
+        return httpx.Response(200, text=pages[offset], request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    def client_factory(**kwargs):
+        return httpx.Client(transport=transport, **kwargs)
+
+    monkeypatch.setattr(nys_source.httpx, "Client", client_factory)
+    destination = tmp_path / "nys.csv"
+
+    result = nys_source.download_nys_registration_csv(destination)
+
+    assert result == {"rows": 3, "pages": 2}
+    with destination.open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source))
+    assert len(rows) == 3
+    assert [row["registration_number"] for row in rows] == ["1000001", "1000002", "1000003"]
