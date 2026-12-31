@@ -1,5 +1,5 @@
 import csv
-from pathlib import Path
+
 from urllib.parse import parse_qs
 
 import httpx
