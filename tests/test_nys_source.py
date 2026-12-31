@@ -191,7 +191,7 @@ def test_social_and_legal_directory_sites_are_not_auto_crawled():
 
 
 def test_low_confidence_osm_match_is_saved_as_auto_skipped(db_session):
-    from app.models import DomainCandidate, Firm
+    from app.models import Domain, DomainCandidate, Firm
 
     firm = Firm(
         name="Smith Law Group LLP",
