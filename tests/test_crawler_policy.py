@@ -38,3 +38,50 @@ def test_request_guard_rejects_external_redirect_before_request(monkeypatch):
 
     with pytest.raises(CrawlError, match="outside the verified firm domain"):
         _assert_safe_request_target(httpx.Request("GET", "https://other.example/contact"), "firm.com")
+
+def test_missing_robots_txt_allows_public_crawl():
+    from app.crawler import _robots
+
+    class Response:
+        status_code = 404
+        text = ""
+
+    class Client:
+        def get(self, _url):
+            return Response()
+
+    parser = _robots(Client(), "https://firm.example/")
+    assert parser.can_fetch("LawFirmResearchBot/1.0", "https://firm.example/")
+    assert parser.can_fetch("LawFirmResearchBot/1.0", "https://firm.example/contact")
+
+
+def test_forbidden_robots_txt_still_blocks_crawl():
+    import pytest
+    from app.crawler import CrawlError, _robots
+
+    class Response:
+        status_code = 403
+        text = ""
+
+    class Client:
+        def get(self, _url):
+            return Response()
+
+    with pytest.raises(CrawlError, match="robots.txt access restricted"):
+        _robots(Client(), "https://firm.example/")
+
+
+def test_robots_txt_rules_are_still_respected():
+    from app.crawler import _robots
+
+    class Response:
+        status_code = 200
+        text = "User-agent: *\\nDisallow: /private"
+
+    class Client:
+        def get(self, _url):
+            return Response()
+
+    parser = _robots(Client(), "https://firm.example/")
+    assert parser.can_fetch("LawFirmResearchBot/1.0", "https://firm.example/contact")
+    assert not parser.can_fetch("LawFirmResearchBot/1.0", "https://firm.example/private")
