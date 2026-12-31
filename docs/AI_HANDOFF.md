@@ -98,6 +98,8 @@ The following fixes are part of the documented development history and should no
 
 The branch also includes tests for these regression areas. Run the full suite before concluding that the current branch is healthy.
 
+- Crawl jobs now queue a separate continuation job when the URL queue still contains eligible same-domain URLs after the page limit; this prevents workers from becoming idle after eight pages while sitemap URLs remain.
+
 ## 8. Known gaps and risks to keep visible
 
 1. **Source coverage is incomplete.** NYS has no website/email fields and OSM does not map every office. A list with no website column also needs a configured discovery source; no source means there is nothing reliable to crawl. Zero emails can be a coverage problem rather than a dashboard/export bug.
