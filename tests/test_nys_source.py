@@ -98,7 +98,7 @@ def test_osm_pbf_download_resumes_after_interrupted_connection(monkeypatch, tmp_
     assert len(requests) == 2
     assert requests[1].headers["Range"] == "bytes=5-"
 
-def test_ambiguous_osm_firm_matches_both_require_manual_review():
+def test_ambiguous_osm_firm_matches_are_not_auto_accepted():
     firms = [
         {
             "id": firm_id,
@@ -129,3 +129,173 @@ def test_ambiguous_osm_firm_matches_both_require_manual_review():
     assert len(ranked) == 2
     assert ranked[0]["score"]["score"] == ranked[1]["score"]["score"]
     assert all(not item["score"]["auto_accept"] for item in ranked)
+
+
+def test_unique_exact_name_and_city_match_is_auto_accepted():
+    firms = [
+        {
+            "id": 1,
+            "name": "Smith Law Group LLP",
+            "normalized_name": "smith law group",
+            "city": "New York",
+            "state": "NY",
+            "address": None,
+            "phone": None,
+            "zip_code": None,
+        },
+        {
+            "id": 2,
+            "name": "Smith Law Group LLP",
+            "normalized_name": "smith law group",
+            "city": "Buffalo",
+            "state": "NY",
+            "address": None,
+            "phone": None,
+            "zip_code": None,
+        },
+    ]
+    office = {
+        "name": "Smith Law Group LLP",
+        "city": "New York",
+        "state": "NY",
+        "website": "https://smithlawgroup.com",
+    }
+
+    ranked = nys_source._rank_firm_matches(
+        office,
+        {"smith law group": firms},
+        {"new york": [firms[0]], "buffalo": [firms[1]]},
+    )
+
+    assert len(ranked) == 1
+    assert ranked[0]["firm"]["id"] == 1
+    assert ranked[0]["score"]["auto_accept"] is True
+
+
+def test_social_and_legal_directory_sites_are_not_auto_crawled():
+    firms = [
+        {
+            "id": 1,
+            "name": "Smith Law Group LLP",
+            "normalized_name": "smith law group",
+            "city": "New York",
+            "state": "NY",
+            "address": None,
+            "phone": None,
+            "zip_code": None,
+        }
+    ]
+    for website in ("https://www.linkedin.com/company/smith-law", "https://www.avvo.com/attorneys/smith"):
+        office = {"name": "Smith Law Group LLP", "city": "New York", "website": website}
+        assert nys_source._rank_firm_matches(office, {"smith law group": firms}, {"new york": firms}) == []
+
+
+def test_low_confidence_osm_match_is_saved_as_auto_skipped(db_session):
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="Smith Law Group LLP",
+        normalized_name="smith law group",
+        identity_key="test:smith-law-group",
+        city="New York",
+        state="NY",
+    )
+    db_session.add(firm)
+    db_session.flush()
+
+    match = {
+        "firm": {"id": firm.id},
+        "score": {
+            "url": "https://unrelated-example.com",
+            "score": 55,
+            "auto_accept": False,
+            "auto_skip_reason": "insufficient_identity_evidence",
+            "evidence": {"name_similarity_percent": 100, "city_match": False},
+        },
+    }
+    office = {"osm_url": "https://www.openstreetmap.org/node/1", "osm_element_type": "node", "osm_element_id": 1}
+
+    result = nys_source._save_osm_match(db_session, office, match)
+
+    candidate = db_session.query(DomainCandidate).one()
+    assert result == "auto_skipped_low_confidence"
+    assert candidate.review_status == "auto_skipped"
+    assert candidate.evidence["automatic_decision_reason"] == "insufficient_identity_evidence"
+    assert db_session.query(Domain).count() == 0
+
+
+def test_legacy_unique_exact_name_city_candidate_is_automatically_crawled(db_session):
+    from app.models import CrawlJob, Domain, DomainCandidate, Firm
+
+    firm = Firm(
+        name="Smith Law Group LLP",
+        normalized_name="smith law group",
+        identity_key="test:smith-legacy",
+        city="New York",
+        state="NY",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    candidate = DomainCandidate(
+        firm_id=firm.id,
+        candidate_url="https://smithlawgroup.com",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=55,
+        evidence={
+            "name_similarity": 40,
+            "city_match": True,
+            "osm_element_id": 123,
+            "osm_element_type": "node",
+        },
+        review_status="pending",
+    )
+    db_session.add(candidate)
+    db_session.commit()
+
+    result = nys_source.auto_resolve_legacy_pending_candidates(db_session)
+
+    domain = db_session.query(Domain).one()
+    crawl_job = db_session.query(CrawlJob).filter_by(job_type="crawl", domain_id=domain.id).one()
+    assert result == {"accepted": 1, "reused": 0, "auto_skipped": 0}
+    assert candidate.review_status == "accepted"
+    assert crawl_job.status == "queued"
+
+
+def test_legacy_ambiguous_candidate_is_auto_skipped_without_crawl(db_session):
+    from app.models import CrawlJob, Domain, DomainCandidate, Firm
+
+    firms = [
+        Firm(
+            name="Smith Law Group LLP",
+            normalized_name="smith law group",
+            identity_key=f"test:smith-duplicate-{index}",
+            city="New York",
+            state="NY",
+            address=f"{index} Main Street",
+        )
+        for index in (1, 2)
+    ]
+    db_session.add_all(firms)
+    db_session.flush()
+    candidate = DomainCandidate(
+        firm_id=firms[0].id,
+        candidate_url="https://smithlawgroup.com",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=55,
+        evidence={
+            "name_similarity": 40,
+            "city_match": True,
+            "osm_element_id": 123,
+            "osm_element_type": "node",
+        },
+        review_status="pending",
+    )
+    db_session.add(candidate)
+    db_session.commit()
+
+    result = nys_source.auto_resolve_legacy_pending_candidates(db_session)
+
+    assert result == {"accepted": 0, "reused": 0, "auto_skipped": 1}
+    assert candidate.review_status == "auto_skipped"
+    assert db_session.query(Domain).count() == 0
+    assert db_session.query(CrawlJob).filter_by(job_type="crawl").count() == 0
