@@ -1,6 +1,6 @@
-import ipaddress, logging, re, socket, time, urllib.robotparser, xml.etree.ElementTree as ET
+import ipaddress, logging, socket, time, urllib.robotparser, xml.etree.ElementTree as ET
 from types import SimpleNamespace
-from datetime import timedelta
+
 from urllib.parse import urljoin, urlparse, urldefrag
 import httpx
 from bs4 import BeautifulSoup
