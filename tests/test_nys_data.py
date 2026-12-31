@@ -89,3 +89,22 @@ def test_osm_parser_rejects_non_lawyer_businesses():
         "node",
         123,
     ) is None
+
+    
+def test_detects_official_nys_registration_csv_header():
+    header = [
+        "Registration Number",
+        "First Name",
+        "Middle Name",
+        "Last Name",
+        "Suffix",
+        "Company Name",
+        "Street 1",
+        "Street 2",
+        "City",
+        "State",
+    ]
+    from app.nys_data import is_nys_registration_header
+
+    assert is_nys_registration_header(header)
+    assert not is_nys_registration_header(["firm_name", "city", "state", "website"])
