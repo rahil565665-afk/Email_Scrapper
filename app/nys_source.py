@@ -210,7 +210,12 @@ def download_nys_osm_pbf(destination: str | Path) -> Path:
 
     partial = destination.with_name(destination.name + ".part")
     timeout = httpx.Timeout(120.0, connect=30.0, read=300.0)
-    base_headers = {"User-Agent": _user_agent(), "Accept": "application/octet-stream"}
+    base_headers = {
+        "User-Agent": _user_agent(),
+        "Accept": "application/octet-stream",
+        # Range offsets and Content-Length must refer to the exact bytes written.
+        "Accept-Encoding": "identity",
+    }
     url = settings.nys_osm_pbf_url or NYS_OSM_PBF_URL
 
     with httpx.Client(timeout=timeout, follow_redirects=True, headers=base_headers) as client:
@@ -263,7 +268,7 @@ def download_nys_osm_pbf(destination: str | Path) -> Path:
 
                     size = offset if mode == "ab" else 0
                     with partial.open(mode) as output:
-                        for chunk in response.iter_bytes(1024 * 1024):
+                        for chunk in response.iter_raw():
                             size += len(chunk)
                             if size > MAX_OSM_BYTES:
                                 partial.unlink(missing_ok=True)
