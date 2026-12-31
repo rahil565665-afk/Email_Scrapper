@@ -1,6 +1,6 @@
 import csv, json, logging
 from decimal import Decimal
-from pathlib import Path
+
 try: import ijson
 except ImportError: ijson=None
 from sqlalchemy import func, insert, select
