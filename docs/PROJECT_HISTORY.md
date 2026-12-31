@@ -25,12 +25,13 @@ The NYS pipeline is maintained in the stacked branch `feature/nys-open-data-emai
 - Group attorneys by firm-office identity rather than treating each attorney registration as a distinct firm.
 - Add the Geofabrik statewide PBF download and a streaming PyOsmium scan for OSM lawyer-office objects.
 - Add resumable PBF transfers, byte-range checks, raw-byte streaming, retry behavior, and the Expat runtime dependency.
-- Match OSM firm names and available city/address/phone evidence to NYS firms; preserve uncertain candidates for operator review.
+- Match OSM firm names and available city/address/phone/ZIP evidence to NYS firms; automatically accept only strong unique matches and mark weak/ambiguous candidates `auto_skipped`.
 - Record enrichment counters so a zero-domain outcome can be diagnosed by stage rather than inferred from a single dashboard total.
 - Preserve exact SourceRecord linkage for imported attorneys.
 - Make manual candidate approval idempotent when the domain already exists.
 - Correct missing-`robots.txt` handling while retaining 401/403 restrictions and transient failure behavior.
-- Add regression tests around OSM download resume, robots behavior, firm matching, source provenance, candidate approval, and export deduplication.
+- Add regression tests around OSM download resume, robots behavior, automatic firm matching, source provenance, legacy pending-candidate resolution, uploaded domain columns, and export deduplication.
+- Change the dashboard from required manual domain approval to unattended domain decisions; display skipped candidates for diagnostics only.
 - Perform focused unused-import cleanups after the code audit.
 
 To inspect the authoritative sequence and all individual changes:
