@@ -47,3 +47,53 @@ def test_nys_csv_downloader_paginates_and_removes_duplicate_headers(monkeypatch,
         rows = list(csv.DictReader(source))
     assert len(rows) == 3
     assert [row["registration_number"] for row in rows] == ["1000001", "1000002", "1000003"]
+
+def test_osm_pbf_download_resumes_after_interrupted_connection(monkeypatch, tmp_path):
+    monkeypatch.setattr(nys_source, "MIN_OSM_BYTES", 1)
+    monkeypatch.setattr(nys_source, "MAX_OSM_BYTES", 100)
+    monkeypatch.setattr(nys_source, "OSM_DOWNLOAD_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(nys_source.time, "sleep", lambda _seconds: None)
+
+    requests = []
+
+    class InterruptedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"abcde"
+            raise httpx.RemoteProtocolError("simulated connection drop")
+
+        def close(self):
+            pass
+
+    def handler(request):
+        requests.append(request)
+        range_header = request.headers.get("Range")
+        if range_header is None:
+            return httpx.Response(
+                200,
+                headers={"Content-Length": "10"},
+                stream=InterruptedStream(),
+                request=request,
+            )
+        assert range_header == "bytes=5-"
+        return httpx.Response(
+            206,
+            headers={"Content-Length": "5", "Content-Range": "bytes 5-9/10"},
+            content=b"fghij",
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+
+    def client_factory(**kwargs):
+        return real_client(transport=transport, **kwargs)
+
+    monkeypatch.setattr(nys_source.httpx, "Client", client_factory)
+    destination = tmp_path / "new-york.osm.pbf"
+
+    result = nys_source.download_nys_osm_pbf(destination)
+
+    assert result == destination
+    assert destination.read_bytes() == b"abcdefghij"
+    assert len(requests) == 2
+    assert requests[1].headers["Range"] == "bytes=5-"
