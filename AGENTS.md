@@ -22,10 +22,10 @@ The New York workflow starts from the public NYS Attorney Registrations dataset 
 - The API alone is not the processing system. Do not remove the worker or shared volume and then claim imports/crawls are supported.
 - Vercel is a dashboard/API control-plane deployment only. It does not replace the persistent worker + shared file volume needed for the full NYS import and crawl pipeline.
 - Preserve source provenance. Do not break the relationships between `SourceImport`, `SourceRecord`, `Firm`, `Attorney`, `Domain`, `CrawledPage`, `Email`, and `EmailObservation`.
-- Crawl only operator-verified domains. Preserve same-site redirect checks, public-IP/SSRF checks, robots handling, crawl limits, request delays, and retry policy.
+- Crawl only explicitly supplied websites or candidates automatically accepted by the evidence rules. There must be no required manual domain-approval step. Weak or ambiguous matches must be marked `auto_skipped` with a reason, not guessed or put into a blocking review queue. Preserve same-site redirect checks, public-IP/SSRF checks, robots handling, crawl limits, request delays, and retry policy.
 - Do not add SMTP mailbox probing. Syntax, DNS, and MX checks are not mailbox verification.
 - Preserve suppression behavior: suppressed addresses must not appear in CSV exports.
-- Keep NYS downloads paginated and bounded. Keep OSM PBF processing streaming and its download resumable.
+- Keep NYS downloads paginated and bounded. Keep OSM PBF processing streaming and its download resumable. Preserve the one-time worker job that resolves legacy pending candidates after upgrades.
 - Do not commit secrets, real `.env` values, personal access tokens, passwords, database dumps, or private contact exports.
 
 ## Protect operator data
