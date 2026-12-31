@@ -56,7 +56,6 @@ flowchart TD
     G -->|Yes| H[Verified Domain]
     G -->|No| I[DomainCandidate auto_skipped]
     H --> K[Durable crawl job]
-    H --> K[Durable crawl job]
     K --> L[Robots-aware bounded crawler]
     L --> M[CrawledPage and EmailObservation]
     M --> N[Email + syntax/DNS/MX status]
