@@ -4,9 +4,11 @@ from app.commoncrawl import seed_common_crawl_urls
 from app.crawler import crawl_verified_domain
 from app.db import SessionLocal
 from app.discovery import discover_candidates
+from sqlalchemy import select
+
 from app.ingestion import process_import, enqueue
-from app.jobs import claim_next_job,complete_job,fail_job,renew_lease,write_heartbeat
-from app.models import Domain,DomainCandidate,Firm,utcnow
+from app.jobs import claim_next_job, complete_job, fail_job, renew_lease, write_heartbeat
+from app.models import Domain, DomainCandidate, Firm, utcnow
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"),format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log=logging.getLogger("email_scrapper.worker")
 class LeaseKeeper(threading.Thread):
@@ -33,26 +35,106 @@ def process_job(db,job):
         if not job.source_import_id: raise ValueError("NYS OSM enrichment job missing source import ID")
         from app.nys_source import enrich_nys_firms_from_osm
         return enrich_nys_firms_from_osm(db,job.source_import_id)
-    if job.job_type=="discover":
-        firm=db.get(Firm,job.firm_id)
-        if not firm: return {"missing_firm":True}
-        info={"name":firm.name,"city":firm.city,"state":firm.state,"address":firm.address,"phone":firm.phone}
-        for match,source in discover_candidates(info):
-            candidate=db.query(DomainCandidate).filter_by(firm_id=firm.id,candidate_url=match["url"]).one_or_none()
-            if not candidate:
-                candidate=DomainCandidate(firm_id=firm.id,candidate_url=match["url"],source=source,
-                    confidence_score=match["score"],evidence=match["evidence"],review_status="pending")
-                db.add(candidate)
+    if job.job_type == "discover":
+        firm = db.get(Firm, job.firm_id)
+        if not firm:
+            return {"missing_firm": True}
+
+        info = {
+            "name": firm.name,
+            "city": firm.city,
+            "state": firm.state,
+            "address": firm.address,
+            "phone": firm.phone,
+            "zip_code": firm.zip_code,
+        }
+        totals = {"accepted": 0, "reused": 0, "auto_skipped": 0}
+
+        for match, source in discover_candidates(info):
+            candidate = db.query(DomainCandidate).filter_by(
+                firm_id=firm.id,
+                candidate_url=match["url"],
+            ).one_or_none()
+            if candidate is not None and candidate.review_status == "rejected":
+                continue
+
+            domain = db.query(Domain).filter_by(
+                firm_id=firm.id,
+                registrable_domain=match["domain"],
+            ).one_or_none()
+            evidence = {
+                **match["evidence"],
+                "automatic_decision": "accepted" if match["auto_accept"] else "auto_skipped",
+                "automatic_decision_reason": match.get("auto_skip_reason"),
+            }
+
             if match["auto_accept"]:
-                domain=db.query(Domain).filter_by(firm_id=firm.id,registrable_domain=match["domain"]).one_or_none()
-                if not domain:
-                    domain=Domain(firm_id=firm.id,domain=match["domain"],registrable_domain=match["domain"],
-                        website_url=match["url"],discovery_source=source,confidence_score=match["score"],
-                        verification_status="verified",verification_evidence=match["evidence"])
-                    db.add(domain); db.flush()
-                    enqueue(db,f"crawl:{domain.id}","crawl",firm_id=firm.id,domain_id=domain.id,priority=100)
-                candidate.review_status="accepted"; candidate.reviewed_at=utcnow()
-        db.commit(); return {"candidates":True}
+                if domain is None:
+                    domain = Domain(
+                        firm_id=firm.id,
+                        domain=match["domain"],
+                        registrable_domain=match["domain"],
+                        website_url=match["url"],
+                        discovery_source=source,
+                        confidence_score=match["score"],
+                        verification_status="verified",
+                        verification_evidence=evidence,
+                    )
+                    db.add(domain)
+                    db.flush()
+                    totals["accepted"] += 1
+                else:
+                    totals["reused"] += 1
+
+                enqueue(
+                    db,
+                    f"crawl:{domain.id}",
+                    "crawl",
+                    firm_id=firm.id,
+                    domain_id=domain.id,
+                    priority=100,
+                )
+                if candidate is None:
+                    candidate = DomainCandidate(
+                        firm_id=firm.id,
+                        candidate_url=match["url"],
+                        source=source,
+                        confidence_score=match["score"],
+                        evidence=evidence,
+                        review_status="accepted",
+                        reviewed_at=utcnow(),
+                    )
+                    db.add(candidate)
+                else:
+                    candidate.confidence_score = match["score"]
+                    candidate.evidence = evidence
+                    candidate.review_status = "accepted"
+                    candidate.reviewed_at = utcnow()
+            else:
+                totals["auto_skipped"] += 1
+                if candidate is None:
+                    candidate = DomainCandidate(
+                        firm_id=firm.id,
+                        candidate_url=match["url"],
+                        source=source,
+                        confidence_score=match["score"],
+                        evidence=evidence,
+                        review_status="auto_skipped",
+                        reviewed_at=utcnow(),
+                    )
+                    db.add(candidate)
+                else:
+                    candidate.confidence_score = max(candidate.confidence_score, match["score"])
+                    candidate.evidence = evidence
+                    candidate.review_status = "auto_skipped"
+                    candidate.reviewed_at = utcnow()
+
+        db.commit()
+        return totals
+    if job.job_type == "auto_review_pending_domains":
+        from app.nys_source import auto_resolve_legacy_pending_candidates
+
+        return auto_resolve_legacy_pending_candidates(db)
     if job.job_type=="crawl":
         domain=db.get(Domain,job.domain_id)
         if not domain: raise ValueError("Crawl job references a missing domain")
@@ -79,8 +161,33 @@ def run_once(worker_id=None):
             keeper.stop(); keeper.join(timeout=2)
         write_heartbeat(db,worker_id,None,socket.gethostname()); return True
     finally: db.close()
+def _queue_legacy_candidate_resolution() -> None:
+    """Queue one idempotent sweep for pending candidates created by older releases."""
+    db = SessionLocal()
+    try:
+        pending_id = db.scalar(
+            select(DomainCandidate.id)
+            .where(DomainCandidate.review_status == "pending")
+            .limit(1)
+        )
+        if pending_id is not None:
+            enqueue(
+                db,
+                "auto-resolve-legacy-domain-candidates:v1",
+                "auto_review_pending_domains",
+                priority=90,
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+        log.exception("Could not queue automatic resolution of legacy domain candidates")
+    finally:
+        db.close()
+
+
 def main():
     worker_id=f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"; log.info("Worker started: %s",worker_id)
+    _queue_legacy_candidate_resolution()
     while True:
         try:
             if not run_once(worker_id): time.sleep(settings.worker_poll_seconds)
