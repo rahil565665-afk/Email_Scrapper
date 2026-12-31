@@ -135,7 +135,15 @@ def _robots(client,root):
             try: retry=float(retry)
             except (TypeError,ValueError): retry=60
             raise CrawlError("robots.txt returned HTTP 429",True,retry,"http_429")
-        if r.status_code>=400: return urllib.robotparser.RobotFileParser()
+        if r.status_code >= 400:
+            # RFC 9309 treats an unavailable robots.txt (4xx other than explicit
+            # access denial/rate limiting handled above) as no published rules.
+            # An unparsed RobotFileParser returns False for every URL, silently
+            # preventing crawls of sites that simply do not publish robots.txt.
+            parser = urllib.robotparser.RobotFileParser()
+            parser.set_url(url)
+            parser.parse([])
+            return parser
         parser=urllib.robotparser.RobotFileParser(); parser.set_url(url); parser.parse(r.text.splitlines()); return parser
     except httpx.HTTPError as exc:
         raise CrawlError(f"Could not retrieve robots.txt: {exc}",True,category="robots_unavailable") from exc
