@@ -25,6 +25,14 @@ def process_job(db,job):
     if job.job_type=="import":
         if not job.source_import_id: raise ValueError("Import job missing source import ID")
         return process_import(db,job.source_import_id)
+    if job.job_type=="nys_download":
+        if not job.source_import_id: raise ValueError("NYS download job missing source import ID")
+        from app.nys_source import queue_nys_registration_import
+        return queue_nys_registration_import(db,job.source_import_id)
+    if job.job_type=="nys_osm_enrich":
+        if not job.source_import_id: raise ValueError("NYS OSM enrichment job missing source import ID")
+        from app.nys_source import enrich_nys_firms_from_osm
+        return enrich_nys_firms_from_osm(db,job.source_import_id)
     if job.job_type=="discover":
         firm=db.get(Firm,job.firm_id)
         if not firm: return {"missing_firm":True}
