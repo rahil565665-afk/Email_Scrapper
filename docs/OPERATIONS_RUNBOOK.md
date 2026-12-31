@@ -1,0 +1,194 @@
+# Local operations runbook
+
+This runbook is for the full Docker Compose deployment on Windows/Docker Desktop or a Linux host. Use the repository root as the working directory.
+
+## 1. Before starting
+
+Confirm Docker Desktop is running and that the repository's `.env` has been configured from `.env.example`. Production settings require separate strong values for the admin token, dashboard password, dashboard session secret, and PostgreSQL password. The crawler user-agent must contain a monitored operator email address.
+
+Never paste these secrets into support chats or commit the real `.env`.
+
+## 2. Start or update the stack without deleting data
+
+```powershell
+docker compose up --build --scale worker=1 -d
+docker compose ps
+```
+
+This rebuilds API and worker from the current source and starts the database. It does not intentionally delete named volumes.
+
+Open the dashboard at [http://localhost:8000](http://localhost:8000) and sign in with `DASHBOARD_PASSWORD`.
+
+Check health:
+
+```powershell
+Invoke-RestMethod http://localhost:8000/health
+Invoke-RestMethod http://localhost:8000/api/system/status
+```
+
+For a full processing deployment, confirm:
+- PostgreSQL is healthy and the API reports a PostgreSQL engine.
+- Shared persistent import storage is available.
+- At least one worker is currently connected.
+- The dashboard is not paused or stopped.
+
+## 3. Start the New York public-data workflow once
+
+The dashboard action **Collect public New York law-office data** calls `POST /api/sources/new-york`.
+
+It queues the official NYS attorney-registration download. The worker then:
+1. downloads the Socrata CSV in 50,000-row pages;
+2. imports and groups named New York office records;
+3. preserves attorney/source-record provenance;
+4. downloads the New York Geofabrik OSM PBF;
+5. streams lawyer-office objects through PyOsmium;
+6. matches firms to office websites;
+7. queues crawls for accepted domains and leaves uncertain matches for manual review.
+
+The endpoint refuses a new run when it detects an active NYS import or its key jobs. It does not mean that a second collector run is always useful. Before starting another run, inspect the existing source import and jobs in the dashboard. If the firms are already imported, do not click the collector again just because the email count is zero.
+
+No paid API credential is required for the core NYS/Socrata + Geofabrik OSM workflow. The optional Socrata app token can be left empty. A network connection to those public sources and to firm websites is still required.
+
+## 4. Monitor the pipeline
+
+Follow current worker logs:
+
+```powershell
+docker compose logs --since=10m -f worker
+```
+
+Follow API logs separately:
+
+```powershell
+docker compose logs --since=10m -f api
+```
+
+Useful dashboard counters include firms, verified domains, pending candidates, crawled domains, emails, jobs by status, and failed jobs.
+
+The NYS OSM enrichment completion log includes counters such as:
+- `osm_law_offices`
+- `offices_with_website`
+- `offices_without_website`
+- `offices_with_email_tag`
+- `offices_without_firm_match`
+- `matched`
+- `domains_accepted`
+- `domains_already_present`
+- `review_candidates`
+
+Interpret the stages separately:
+- Firms imported but zero domains: enrichment has not completed, no candidate office websites were found, or matching did not accept any domain.
+- Domains accepted but zero emails: crawl jobs still need to run, sites may be inaccessible, or pages may not publish an email.
+- Pending candidates: review each firm/URL/evidence pair; accept only a genuine official site and reject incorrect matches.
+- Emails found: inspect source-page evidence and validation status before exporting.
+
+An OSM `email` tag is included in enrichment diagnostics; it should not be treated as a stored email result unless code is deliberately extended and tested to persist that tag with provenance.
+
+## 5. Review website candidates
+
+Open **Domain candidates · manual review** in the dashboard. Verify the firm's identity and the candidate website before accepting it.
+
+Accepting a candidate creates or reuses the firm's domain record and queues a crawl. Rejecting a candidate records the review decision. Do not approve a guessed domain solely because its name looks similar.
+
+A website listed in OSM is a public map contribution, not a guarantee that it is current, official, or controlled by the firm.
+
+## 6. Export the email list
+
+When the email counter is non-zero, use the dashboard export action or open:
+
+```text
+http://localhost:8000/api/export.csv
+```
+
+The endpoint streams CSV data, removes suppressed contacts, and deduplicates repeated observations for the same email/firm pair. The same generic address can remain associated with two different firms when there is evidence for each.
+
+If the CSV contains only a header, the export route may be functioning correctly while the database still has zero discovered email records. Check the dashboard's email count and recent worker logs. Do not interpret a blank CSV as proof that the statewide import produced emails.
+
+The validation fields describe syntax and DNS/MX evidence. They do not prove mailbox existence or message deliverability.
+
+## 7. Recovery and troubleshooting
+
+### Worker fails to import PyOsmium because Expat is missing
+
+The Dockerfile installs `libexpat1`. Rebuild the worker and API images from the repository:
+
+```powershell
+docker compose up --build --scale worker=1 -d
+docker compose exec -T worker python -c "import ctypes, osmium; ctypes.CDLL('libexpat.so.1'); print('PyOsmium and Expat OK')"
+```
+
+### OSM download was interrupted
+
+The OSM downloader preserves a partial `*.osm.pbf.part` file and resumes with an HTTP byte-range request after checking the server's `Content-Range`. Do not delete the partial file as a first troubleshooting step.
+
+Inspect recent worker logs:
+
+```powershell
+docker compose logs --since=30m worker
+```
+
+If repeated attempts fail, check available disk space, network stability, and whether the remote server honors range requests. The downloader validates content length/ranges and caps the file size; do not remove those safeguards to force a download.
+
+### Worker appears idle
+
+A running worker may be idle because there is no eligible job or because the pipeline is paused/stopped. Check:
+- `docker compose ps` for a running worker container;
+- the current pipeline mode in the dashboard;
+- job counts/status;
+- the latest worker heartbeat time;
+- the most recent worker logs.
+
+Old heartbeat rows are historical. Use their timestamps, not merely their presence.
+
+### Dashboard shows old errors but zero failed jobs
+
+The error log is historical and can retain earlier failures after recovery. Compare it with the current job-status counts. A historical log entry does not necessarily mean a job is currently failed.
+
+### Zero verified domains
+
+Confirm the NYS import completed and the OSM enrichment job actually ran. Review the enrichment metrics. OSM does not map every law firm and the pipeline intentionally avoids inventing websites. Pending candidates need operator review.
+
+### Zero emails after domains are accepted
+
+Confirm crawl jobs were queued and completed. Check robots policy, network/website errors, page/depth limits, and whether the website displays business email addresses. A phone number or contact form alone will not become an email record.
+
+### Shared import storage is unavailable
+
+The API and worker must mount the same Compose named volume at `/data`, with `IMPORT_DIR=/data/imports` and `IMPORT_STORAGE_SHARED=true` in their effective Compose environment. Do not set the shared flag true when API and worker are actually on separate ephemeral filesystems.
+
+## 8. Safe stop, backup, and restore discipline
+
+Stop containers while preserving data:
+
+```powershell
+docker compose down
+```
+
+**Do not use `docker compose down -v` for routine shutdowns.** The `-v` option removes named volumes, including PostgreSQL data and shared import files.
+
+Create a PostgreSQL logical backup:
+
+```powershell
+docker compose exec -T db pg_dump -U scraper scraper | Set-Content -Encoding ascii .\law-firm-discovery-backup.sql
+```
+
+The SQL dump does not include files in `app-data`. Back up the shared import volume separately if original source files and resumable downloads must be retained. Test restoration to a separate disposable database/volume before relying on a backup.
+
+## 9. Useful API endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Basic readiness response. |
+| `GET /api/system/status` | API, database, storage, worker, and runtime mode. |
+| `GET /api/stats` | Import/firm/domain/email/job counters. |
+| `POST /api/sources/new-york` | Queue NYS public-data collection. |
+| `POST /api/pipeline/{start,resume,pause,stop}` | Change global pipeline mode. |
+| `POST /api/jobs/retry-failed` | Retry currently failed jobs. |
+| `GET /api/domain-candidates` | Review pending website candidates. |
+| `POST /api/domain-candidates/{id}/review` | Accept or reject a candidate. |
+| `GET /api/emails` | Browse discovered email results. |
+| `GET /api/export.csv` | Stream unsuppressed CSV results. |
+| `GET /api/workers` | Inspect worker heartbeats. |
+| `GET /api/errors` | Inspect historical error records. |
+
+Management endpoints require an authenticated dashboard session or `X-Admin-Token`. Do not expose the local API or PostgreSQL port to an untrusted network.
