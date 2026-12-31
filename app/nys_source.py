@@ -14,9 +14,9 @@ from rapidfuzz import fuzz, process
 from sqlalchemy import select
 
 from app.config import settings
-from app.discovery import score_domain_candidate
+from app.discovery import is_eligible_website_url, score_domain_candidate
 from app.models import Domain, DomainCandidate, Firm, SourceImport
-from app.normalize import normalize_address, normalize_name, normalize_phone, normalize_state, normalize_url, normalize_zip, registrable_domain
+from app.normalize import normalize_name, normalize_state, normalize_url, registrable_domain
 from app.nys_data import (
     NYS_OSM_ATTRIBUTION_URL,
     NYS_OSM_PBF_URL,
@@ -29,34 +29,9 @@ PAGE_SIZE = 50_000
 MAX_NYS_ROWS = 1_000_000
 MAX_OSM_BYTES = 2 * 1024 * 1024 * 1024
 
-# OSM sometimes contains social profiles and lawyer-directory pages in its website
-# tag. Those are not treated as the firm's official website for automatic crawling.
-NON_FIRM_WEBSITE_DOMAINS = {
-    "facebook.com",
-    "instagram.com",
-    "linkedin.com",
-    "twitter.com",
-    "x.com",
-    "youtube.com",
-    "youtu.be",
-    "yelp.com",
-    "avvo.com",
-    "justia.com",
-    "lawyers.com",
-    "findlaw.com",
-    "martindale.com",
-    "superlawyers.com",
-    "nolo.com",
-    "lawinfo.com",
-}
-
-
 def _is_eligible_firm_website(url: str | None) -> bool:
-    normalized = normalize_url(url)
-    if not normalized:
-        return False
-    domain = registrable_domain(normalized)
-    return domain not in NON_FIRM_WEBSITE_DOMAINS
+    """Use the shared policy for public firm websites, not profiles/directories."""
+    return is_eligible_website_url(url)
 
 
 def _user_agent() -> str:
