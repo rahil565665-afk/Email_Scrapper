@@ -125,7 +125,7 @@ The importer also accepts common aliases such as `name`, `law_firm`, `address`, 
 
 For best first-run results, provide the official `website` column when your source dataset has it. Rows without websites are queued for domain discovery. OpenStreetMap discovery is optional and disabled by default; enable `OSM_ENABLED=true` in `.env` only if you want to use its public Overpass service, and keep its use modest. The optional configured JSON search API adapter is available through `DOMAIN_SEARCH_API_URL` and `DOMAIN_SEARCH_API_KEY`. No search-engine result pages are scraped and no domains are guessed from firm names.
 
-The pipeline imports and normalizes rows, discovers candidate domains, pauses uncertain matches for review, crawls accepted domains, stores extracted addresses with the exact source page, and exposes results for filtering/export. An MX record means the domain publishes mail routing; it does not prove an individual mailbox exists or will accept a message.
+The pipeline imports and normalizes rows, crawls explicitly supplied websites automatically, and discovers websites through configured public sources when a website is missing. Strong, unique matches are automatically accepted and crawled; weak or ambiguous matches are recorded as skipped and do not require manual review. Extracted addresses retain their source page. An MX record means the domain publishes mail routing; it does not prove an individual mailbox exists or will accept a message.
 
 ### Seed automatically from official New York public data (no CSV upload needed)
 
