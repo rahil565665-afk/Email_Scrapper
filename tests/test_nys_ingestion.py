@@ -1,7 +1,7 @@
 from sqlalchemy import select
 
-from app.ingestion import _persist_nys_batch
-from app.models import Attorney, Firm, SourceImport, SourceRecord
+from app.ingestion import _persist_batch, _persist_nys_batch
+from app.models import Attorney, CrawlJob, Domain, Firm, SourceImport, SourceRecord
 
 
 def _row(registration_number, first_name, last_name):
@@ -74,3 +74,31 @@ def test_nys_batch_groups_attorneys_by_office_and_is_repeat_safe(db_session):
     assert len(db_session.scalars(select(Firm)).all()) == 1
     assert len(db_session.scalars(select(Attorney)).all()) == 3
     assert len(db_session.scalars(select(SourceRecord)).all()) == 3
+
+
+def test_uploaded_domain_column_is_automatically_verified_and_crawled(db_session):
+    source = SourceImport(
+        source_name="user_upload",
+        file_name="firms.csv",
+        file_path="/tmp/firms.csv",
+        file_format="csv",
+        status="processing",
+    )
+    db_session.add(source)
+    db_session.flush()
+
+    valid, inserted = _persist_batch(
+        db_session,
+        source,
+        [(1, {"firm_name": "Example Legal Group", "city": "New York", "state": "NY", "domain": "examplelegalgroup.com"})],
+    )
+    db_session.commit()
+
+    firm = db_session.query(Firm).one()
+    domain = db_session.query(Domain).one()
+    crawl = db_session.query(CrawlJob).filter_by(job_type="crawl", domain_id=domain.id).one()
+    assert (valid, inserted) == (1, 1)
+    assert firm.website_url == "https://examplelegalgroup.com/"
+    assert domain.registrable_domain == "examplelegalgroup.com"
+    assert domain.verification_status == "verified"
+    assert crawl.status == "queued"
