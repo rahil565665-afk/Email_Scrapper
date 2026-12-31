@@ -50,6 +50,10 @@ def enqueue(db,key,job_type,firm_id=None,domain_id=None,source_import_id=None,pr
         return
     db.add(CrawlJob(dedupe_key=key,job_type=job_type,firm_id=firm_id,domain_id=domain_id,
         source_import_id=source_import_id,status="queued",priority=priority))
+    # SessionLocal disables autoflush. Flush this row so a second enqueue() call
+    # for the same key in the same transaction sees it instead of inserting a
+    # duplicate that fails the unique constraint at commit time.
+    db.flush()
 def create_import(db,filename,fmt,source_name,path):
     item=SourceImport(file_name=filename,file_format=fmt,source_name=source_name,file_path=path,status="queued")
     db.add(item); db.flush(); enqueue(db,f"import:{item.id}","import",source_import_id=item.id,priority=50)
