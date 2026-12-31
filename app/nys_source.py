@@ -185,7 +185,7 @@ def _parse_content_range(value: str | None, expected_start: int) -> int:
     """Validate a byte Content-Range header and return the complete object size."""
     import re
 
-    match = re.fullmatch(r"bytes (\\d+)-(\\d+)/(\\d+)", (value or "").strip())
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", (value or "").strip())
     if not match:
         raise ValueError(f"Invalid or missing HTTP Content-Range: {value!r}")
     start, end, total = (int(part) for part in match.groups())
