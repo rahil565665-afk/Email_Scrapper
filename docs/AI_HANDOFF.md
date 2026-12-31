@@ -63,12 +63,11 @@ For any new work, query GitHub for current branch heads/PR state before writing.
 
 ## 5. Latest known test/CI evidence
 
-At the time the automatic-domain changes were started:
-- The operator ran `docker compose exec -T api python -m pytest -q` on commit `3d57a14`; the result was **39 passed in 2.97s**.
-- The operator also confirmed `PyOsmium and Expat OK`, API health, PostgreSQL connectivity, shared storage, and a live worker heartbeat on that revision.
-- That 39-test result predates the automatic-domain changes in the current feature branch. Do not report it as proof that the new changes pass.
-- The Vercel status is a deployment check, not a Python test. No GitHub Actions test runs were returned for the previous feature commit.
-- The current automatic-domain changes and their newly added tests have not yet been executed in the operator's Docker environment.
+Latest automated verification:
+- The operator ran `docker compose exec -T api python -m pytest -q` on commit `3d57a14`; **39 passed in 2.97s**, and confirmed `PyOsmium and Expat OK`, API health, PostgreSQL, shared storage, and a live worker heartbeat.
+- After the unattended-domain changes, GitHub Actions ran `python -m pytest -q` on commit `305d1c7`; **49 passed in 0.88s** (workflow run `52999954863`). This covers all repository unit tests on Python 3.12, including the new automatic-resolution tests.
+- That CI run is not a Docker/PostgreSQL concurrency test and does not prove a live NYS crawl has produced emails. The operator still needs to rebuild their local API/worker images and observe the existing pending-candidate resolution and crawl jobs.
+- The latest Vercel check was reported as a build-rate-limit failure; Vercel is not the processing data plane and that result is separate from the passing Python test run.
 
 Always record the exact command, commit, and result when running tests. Do not state "all tests pass" unless the current branch was actually tested.
 
@@ -78,7 +77,7 @@ This was reported during the 2026-12-31 conversation and may now be stale:
 
 - 436,445 NYS attorney registration records had been imported.
 - Those records were grouped into 79,333 NY firm/office records.
-- The OSM enrichment run completed with 735 lawyer-office objects scanned, 96 matches, zero automatically accepted domains under the old conservative threshold, and 109 candidates awaiting review.
+- The OSM enrichment run completed with 735 lawyer-office objects scanned, 96 matches, zero automatically accepted domains under the old conservative threshold, and 109 candidates awaiting review. The new code queues a one-time database-only worker job to resolve those legacy candidates without another PBF download.
 - The user then rebuilt the worker with `libexpat1`; the PyOsmium import check passed and the 478.4 MB OSM PBF was scanned successfully.
 - The API reported PostgreSQL healthy, shared persistent storage available, imports supported, and a live worker. The operator subsequently ran the 39-test suite noted above.
 - The current code adds automatic matching and a one-time worker sweep for the 109 legacy pending candidates; these results have not yet been observed on the local database.
@@ -94,7 +93,7 @@ The following fixes are part of the documented development history and should no
 - Treat an ordinary missing `robots.txt` response as an empty policy while retaining restrictions for 401/403 and transient failures.
 - Automatically accept strong, unique exact-name/city matches; if names are duplicated, require a clear corroborating address/phone/ZIP match and score margin. Fuzzy matches require near-exact similarity plus city and secondary location evidence. Mark ambiguous/weak candidates `auto_skipped`.
 - Link NYS attorney rows to their exact `SourceRecord` provenance rows.
-- Reuse an already-created domain when approving a duplicate candidate instead of violating the firm/domain uniqueness constraint.
+- Reuse already-created firm domains, flush newly enqueued jobs/candidates so repeated operations within one transaction see them, and avoid unique-constraint errors or duplicate crawl jobs.
 - Emit OSM enrichment counters that distinguish mapped offices, website coverage, email tags, matches, accepted domains, ambiguous skips, low-confidence skips, and non-firm websites.
 
 The branch also includes tests for these regression areas. Run the full suite before concluding that the current branch is healthy.
