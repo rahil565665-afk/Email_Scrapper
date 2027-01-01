@@ -373,3 +373,113 @@ def test_existing_domain_is_reused_and_crawl_job_is_not_duplicated(db_session):
     assert first == second == "existing"
     assert db_session.query(Domain).filter_by(firm_id=firm.id).count() == 1
     assert db_session.query(CrawlJob).filter_by(job_type="crawl", domain_id=domain.id).count() == 1
+
+
+
+def test_candidate_site_identity_requires_content_and_location():
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="Sullivan & Cromwell LLP",
+        normalized_name="sullivan and cromwell",
+        identity_key="test:sullivan-cromwell",
+        city="New York",
+        state="NY",
+        zip_code="10004",
+    )
+    candidate = DomainCandidate(
+        firm_id=1,
+        candidate_url="https://www.sullcrom.com/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=75,
+        evidence={"city_match": True, "zip_match": True},
+        review_status="auto_skipped",
+    )
+    good_site = {
+        "title": "Sullivan & Cromwell | Global Law Firm",
+        "headings": ["Sullivan & Cromwell"],
+        "text": "New York NY 10004 Contact our attorneys.",
+        "pages": 2,
+    }
+    assert nys_source._candidate_site_identity(firm, candidate, good_site)["accepted"] is True
+
+    unrelated = {
+        "title": "Example Real Estate Company",
+        "headings": ["Welcome"],
+        "text": "New York NY 10004",
+        "pages": 2,
+    }
+    assert nys_source._candidate_site_identity(firm, candidate, unrelated)["accepted"] is False
+
+
+def test_candidate_site_identity_requires_page_location_for_duplicate_firm_names():
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="Smith Law Group LLP",
+        normalized_name="smith law group",
+        identity_key="test:smith-site",
+        city="New York",
+        state="NY",
+    )
+    candidate = DomainCandidate(
+        firm_id=1,
+        candidate_url="https://smithlaw.example/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=80,
+        evidence={"city_match": True, "address_score": 20},
+        review_status="auto_skipped",
+    )
+    site = {
+        "title": "Smith Law Group | Attorneys",
+        "headings": ["Smith Law Group"],
+        "text": "New York attorneys and legal services.",
+        "pages": 1,
+    }
+    result = nys_source._candidate_site_identity(firm, candidate, site, duplicate_name_city=True)
+    assert result["accepted"] is False
+    assert result["reason"] == "duplicate_firm_name_requires_page_level_location_match"
+
+
+def test_recheck_promotes_content_verified_skipped_candidate(db_session, monkeypatch):
+    from app.models import CrawlJob, Domain, DomainCandidate, Firm
+
+    firm = Firm(
+        name="Sullivan & Cromwell LLP",
+        normalized_name="sullivan and cromwell",
+        identity_key="test:sullivan-recheck",
+        city="New York",
+        state="NY",
+        zip_code="10004",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    candidate = DomainCandidate(
+        firm_id=firm.id,
+        candidate_url="https://www.sullcrom.com/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=75,
+        evidence={"city_match": True, "zip_match": True, "osm_element_id": 123, "osm_element_type": "node"},
+        review_status="auto_skipped",
+    )
+    db_session.add(candidate)
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "app.crawler.inspect_candidate_website",
+        lambda _url, max_pages=3: {
+            "title": "Sullivan & Cromwell | Global Law Firm",
+            "headings": ["Sullivan & Cromwell"],
+            "text": "New York NY 10004 Contact our attorneys.",
+            "pages": 2,
+        },
+    )
+    result = nys_source.recheck_skipped_website_candidates(db_session)
+
+    domain = db_session.query(Domain).one()
+    crawl = db_session.query(CrawlJob).filter_by(domain_id=domain.id, job_type="crawl").one()
+    assert result["checked"] == 1
+    assert result["accepted"] == 1
+    assert candidate.review_status == "accepted"
+    assert domain.verification_status == "verified"
+    assert crawl.status == "queued"
