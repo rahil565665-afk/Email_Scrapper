@@ -162,7 +162,7 @@ def _extract_pdf_text(content: bytes) -> str:
         text = page.extract_text() or ""
         if text:
             pieces.append(text[:100_000])
-    return "\\n".join(pieces)[:1_000_000]
+    return "\n".join(pieces)[:1_000_000]
 
 
 def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
