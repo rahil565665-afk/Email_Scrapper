@@ -55,7 +55,7 @@ These controls are security and source-respect requirements, not optional perfor
 
 ## 5. Email data and validation semantics
 
-The email extractor recognizes `mailto:` links, JSON-LD, visible page text, and common textual obfuscations. Each observation should retain the firm and source-page evidence needed to explain where an address was found.
+The email extractor recognizes `mailto:` links, JSON-LD, visible page text, common textual obfuscations, Cloudflare email-protection attributes, selected contact/accessibility metadata attributes, decoded HTML source markup, and text extracted from bounded public PDFs. Each observation should retain the firm and source-page evidence needed to explain where an address was found. This improves coverage but cannot guarantee a result from sites that do not publish an address, block automated access, or only render contact data dynamically in a browser.
 
 Validation is limited to:
 - email syntax;
