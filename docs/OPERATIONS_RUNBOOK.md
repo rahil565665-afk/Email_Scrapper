@@ -86,7 +86,7 @@ Interpret the stages separately:
 - Auto-skipped candidates: these did not meet the initial matching rules. A separate worker job now revisits saved OSM candidates, inspects up to three robots-allowed homepage/contact pages, and promotes a candidate only when page identity and location evidence support the association. Candidates that remain ambiguous or inaccessible stay skipped; no manual approval is required.
 - Emails found: inspect source-page evidence and validation status before exporting.
 
-An OSM `email` tag is included in enrichment diagnostics; it should not be treated as a stored email result unless code is deliberately extended and tested to persist that tag with provenance.
+An OSM `email` tag is included in enrichment diagnostics; it is still not stored as an email result. Website crawling extracts from mailto links, JSON-LD, visible text, Cloudflare-protected addresses, selected contact/accessibility attributes, source markup, common textual obfuscations, and bounded public PDF text. No extractor can guarantee an address where a site does not publish one, blocks access, or only renders the contact value dynamically in the browser.
 
 ## 5. Automatic website decisions
 
