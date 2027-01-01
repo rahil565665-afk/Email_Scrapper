@@ -1,4 +1,5 @@
-import ipaddress, logging, socket, time, urllib.robotparser, xml.etree.ElementTree as ET
+import ipaddress, logging, re, socket, time, urllib.robotparser, xml.etree.ElementTree as ET
+from io import BytesIO
 from types import SimpleNamespace
 
 from urllib.parse import urljoin, urlparse, urldefrag
@@ -11,6 +12,8 @@ from app.config import settings
 from app.models import CrawlUrl, CrawledPage, Email, EmailObservation, SuppressionEntry, utcnow
 from app.extraction import extract_emails
 from app.validation import validate_business_email
+from app.normalize import registrable_domain
+from pypdf import PdfReader
 
 log=logging.getLogger(__name__)
 class CrawlError(RuntimeError):
@@ -61,7 +64,7 @@ def _clean_url(url):
     url,_=urldefrag(url)
     p=urlparse(url)
     if p.scheme not in {"http","https"} or not p.hostname: return None
-    if p.path.lower().endswith((".pdf",".jpg",".jpeg",".png",".gif",".zip",".doc",".docx",".xls",".xlsx")): return None
+    if p.path.lower().endswith((".jpg",".jpeg",".png",".gif",".zip",".doc",".docx",".xls",".xlsx",".ppt",".pptx")): return None
     if any(x in p.path.lower() for x in ("/login","/wp-admin","/calendar","/events/")): return None
     return p._replace(query="",fragment="").geturl()
 
@@ -69,7 +72,8 @@ def _get_limited(client,url,limit):
     # Stream response bodies so an unexpectedly large page cannot exhaust worker memory.
     with client.stream("GET",url) as response:
         ctype=response.headers.get("content-type","").split(";")[0].lower()
-        if response.status_code>=400 or ctype not in {"text/html","application/xhtml+xml"}:
+        is_pdf = ctype == "application/pdf" or urlparse(str(response.url)).path.lower().endswith(".pdf")
+        if response.status_code>=400 or (ctype not in {"text/html","application/xhtml+xml"} and not is_pdf):
             return SimpleNamespace(status_code=response.status_code,url=response.url,headers=response.headers,
                                    content=b"",text="",encoding="utf-8")
         body=bytearray()
@@ -148,6 +152,101 @@ def _robots(client,root):
     except httpx.HTTPError as exc:
         raise CrawlError(f"Could not retrieve robots.txt: {exc}",True,category="robots_unavailable") from exc
 
+
+def _extract_pdf_text(content: bytes) -> str:
+    """Extract bounded text from a public PDF; never parse unbounded files."""
+    reader = PdfReader(BytesIO(content), strict=False)
+    page_limit = max(1, settings.crawl_pdf_max_pages)
+    pieces = []
+    for page in reader.pages[:page_limit]:
+        text = page.extract_text() or ""
+        if text:
+            pieces.append(text[:100_000])
+    return "\\n".join(pieces)[:1_000_000]
+
+
+def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
+    """Fetch a few public homepage/contact pages to verify a saved website candidate.
+
+    This pre-verification probe obeys robots.txt, same-domain redirects, public-IP
+    checks, request delays, timeouts and response-size limits. It never persists
+    contacts or creates a Domain; the candidate must pass firm identity checks first.
+    """
+    base = registrable_domain(url)
+    headers = {"User-Agent": settings.crawl_user_agent, "Accept": "text/html,application/xhtml+xml"}
+    timeout = httpx.Timeout(settings.crawl_timeout_seconds)
+    result = {"title": "", "headings": [], "description": "", "text": "", "pages": 0, "blocked": False}
+    try:
+        with httpx.Client(
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=True,
+            max_redirects=settings.crawl_max_redirects,
+            trust_env=False,
+            event_hooks={"request": [_request_target_guard(base)]},
+        ) as client:
+            robots = _robots(client, url)
+            start = _clean_url(url)
+            if not start or not robots.can_fetch(settings.crawl_user_agent, start):
+                result["blocked"] = True
+                return result
+            queue = [start]
+            queued = {start}
+            visited = set()
+            contact_terms = ("contact", "about", "attorney", "lawyer", "team", "staff", "our-firm", "people")
+            text_parts = []
+            headings = []
+            while queue and len(visited) < max(1, min(max_pages, 3)):
+                target = queue.pop(0)
+                if target in visited or not _same_site(target, base):
+                    continue
+                if not robots.can_fetch(settings.crawl_user_agent, target):
+                    continue
+                if visited:
+                    time.sleep(settings.crawl_request_delay_seconds)
+                response = _get_limited(client, target, settings.crawl_max_response_bytes)
+                visited.add(target)
+                if response.status_code >= 400:
+                    continue
+                ctype = response.headers.get("content-type", "").split(";")[0].lower()
+                if ctype not in {"text/html", "application/xhtml+xml"}:
+                    continue
+                final_url = str(response.url)
+                if not _same_site(final_url, base):
+                    continue
+                soup = BeautifulSoup(response.text, "html.parser")
+                if not result["title"] and soup.title:
+                    result["title"] = soup.title.get_text(" ", strip=True)[:300]
+                if not result["description"]:
+                    meta = soup.find("meta", attrs={"name": re.compile("^description$", re.I)})
+                    if meta:
+                        result["description"] = str(meta.get("content") or "")[:500]
+                for heading in soup.select("h1, h2")[:12]:
+                    value = heading.get_text(" ", strip=True)
+                    if value and value not in headings:
+                        headings.append(value[:240])
+                body = soup.get_text(" ", strip=True)
+                if body:
+                    text_parts.append(body[:18_000])
+                result["pages"] = len(visited)
+                for anchor in soup.select("a[href]"):
+                    href = _clean_url(urljoin(final_url, anchor.get("href", "")))
+                    if not href or href in queued or not _same_site(href, base):
+                        continue
+                    signal = (anchor.get_text(" ", strip=True) + " " + anchor.get("href", "")).casefold()
+                    if any(term in signal for term in contact_terms):
+                        queue.append(href)
+                        queued.add(href)
+                        if len(queue) >= 8:
+                            break
+            result["headings"] = headings[:20]
+            result["text"] = " ".join(text_parts)[:50_000]
+            return result
+    except (httpx.HTTPError, CrawlError, OSError, ValueError) as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"[:500]
+        return result
+
+
 def crawl_verified_domain(db,domain):
     if domain.verification_status!="verified": raise CrawlError("Refusing to crawl an unverified domain",False,"", "unverified_domain")
     root=domain.website_url
@@ -201,18 +300,27 @@ def crawl_verified_domain(db,domain):
             row.last_http_status=response.status_code
             final_url=str(response.url)
             ctype=response.headers.get("content-type","").split(";")[0].lower()
-            if response.status_code>=400 or ctype not in {"text/html","application/xhtml+xml"} or len(response.content)>settings.crawl_max_response_bytes:
-                row.status="skipped"; row.last_error="Non-HTML, HTTP error, or response too large"; db.commit(); continue
+            is_pdf = ctype == "application/pdf" or urlparse(final_url).path.lower().endswith(".pdf")
+            if response.status_code>=400 or (ctype not in {"text/html","application/xhtml+xml"} and not is_pdf) or len(response.content)>settings.crawl_max_response_bytes:
+                row.status="skipped"; row.last_error="Unsupported content type, HTTP error, or response too large"; db.commit(); continue
             if not _same_site(final_url,base):
                 row.status="blocked"; row.last_error="Cross-domain redirect"; db.commit(); continue
-            soup=BeautifulSoup(response.text,"html.parser")
+            if is_pdf:
+                try:
+                    page_document = _extract_pdf_text(response.content)
+                except Exception as exc:
+                    row.status="skipped"; row.last_error=f"PDF text extraction failed: {type(exc).__name__}"; db.commit(); continue
+                page_soup = None
+            else:
+                page_document = response.text
+                page_soup = BeautifulSoup(response.text,"html.parser")
             page=db.scalar(select(CrawledPage).where(CrawledPage.domain_id==domain.id,CrawledPage.url==final_url))
             if not page:
                 page=CrawledPage(domain_id=domain.id,url=final_url,http_status=response.status_code,content_type=ctype)
                 db.add(page); db.flush()
             else:
                 page.http_status=response.status_code; page.content_type=ctype; page.crawl_timestamp=utcnow()
-            for item in extract_emails(response.text,final_url):
+            for item in extract_emails(page_document,final_url):
                 email=db.scalar(select(Email).where(Email.normalized_email==item.normalized_email))
                 if not email:
                     status=validate_business_email(item.normalized_email)
@@ -230,12 +338,12 @@ def crawl_verified_domain(db,domain):
             row.status="completed"; row.last_error=None
             pages+=1
             next_urls=[]
-            if row.depth<settings.crawl_max_depth:
-                for a in soup.select("a[href]"):
+            if page_soup is not None and row.depth<settings.crawl_max_depth:
+                for a in page_soup.select("a[href]"):
                     target=_clean_url(urljoin(final_url,a.get("href","")))
                     if target and _same_site(target,base):
-                        text=(a.get_text(" ",strip=True)+" "+a.get("href","")).lower()
-                        priority=100 if any(k in text for k in ("contact","about","attorney","lawyer","team","location","office")) else 10
+                        link_text=(a.get_text(" ",strip=True)+" "+a.get("href","")).lower()
+                        priority=110 if any(k in link_text for k in ("contact","about","attorney","lawyer","team","location","office","staff","people")) else 10
                         next_urls.append((target,priority))
             for target,priority in next_urls:
                 stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
