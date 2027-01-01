@@ -128,6 +128,25 @@ def _sitemap_urls(client,root,base,robots):
                 if len(found)>=100: break
     return list(dict.fromkeys(found))
 
+
+def _common_contact_urls(root, base, robots):
+    """Return a small set of conventional same-domain contact/team paths."""
+    paths = (
+        "/contact",
+        "/contact-us",
+        "/about/contact",
+        "/team",
+        "/attorneys",
+        "/people",
+    )
+    urls = []
+    for path in paths:
+        candidate = _clean_url(urljoin(root, path))
+        if candidate and _same_site(candidate, base) and robots.can_fetch(settings.crawl_user_agent, candidate):
+            urls.append(candidate)
+    return list(dict.fromkeys(urls))
+
+
 def _robots(client,root):
     url=urljoin(root,"/robots.txt")
     try:
@@ -261,9 +280,16 @@ def crawl_verified_domain(db,domain):
         existing=db.scalars(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc())).all()
         if not existing:
             db.add(CrawlUrl(domain_id=domain.id,url=start,depth=0,priority=100,status="queued")); db.commit()
-        for sitemap_url in _sitemap_urls(client,root,base,robots):
+        # Some firms keep contact pages out of visible navigation or build the
+        # menu with client-side scripts. Seed a short, same-domain list of common
+        # contact/team paths in addition to sitemap and discovered internal links.
+        seed_urls = [
+            (url, 110) for url in _common_contact_urls(root, base, robots)
+        ]
+        seed_urls.extend((url, 70) for url in _sitemap_urls(client, root, base, robots))
+        for seed_url, priority in seed_urls:
             stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
-                domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
+                domain_id=domain.id,url=seed_url,depth=1,priority=priority,status="queued")
             db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
         db.commit()
         pages=emails=0
