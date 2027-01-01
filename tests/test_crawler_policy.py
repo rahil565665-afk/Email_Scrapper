@@ -85,3 +85,20 @@ def test_robots_txt_rules_are_still_respected():
     parser = _robots(Client(), "https://firm.example/")
     assert parser.can_fetch("LawFirmResearchBot/1.0", "https://firm.example/contact")
     assert not parser.can_fetch("LawFirmResearchBot/1.0", "https://firm.example/private")
+
+
+
+def test_pdf_text_extraction_is_page_bounded(monkeypatch):
+    from types import SimpleNamespace
+    from app import crawler
+
+    class FakePdfReader:
+        def __init__(self, _stream, strict=False):
+            self.pages = [
+                SimpleNamespace(extract_text=lambda: "contact@firmexample.com"),
+                SimpleNamespace(extract_text=lambda: "office@firmexample.com"),
+            ]
+
+    monkeypatch.setattr(crawler, "PdfReader", FakePdfReader)
+    monkeypatch.setattr(crawler.settings, "crawl_pdf_max_pages", 1)
+    assert crawler._extract_pdf_text(b"fake-pdf") == "contact@firmexample.com"
