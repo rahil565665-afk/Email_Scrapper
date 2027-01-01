@@ -20,6 +20,7 @@ dependencies = [
   "rapidfuzz==3.13.0",
   "ijson==3.4.0",
   "osmium==4.4.0",
+  "pypdf==5.6.1",
 ]
 
 [tool.pytest.ini_options]
