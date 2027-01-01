@@ -5,6 +5,7 @@ import csv
 import io
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -16,7 +17,15 @@ from sqlalchemy import select
 from app.config import settings
 from app.discovery import is_eligible_website_url, score_domain_candidate
 from app.models import Domain, DomainCandidate, Firm, SourceImport, utcnow
-from app.normalize import normalize_name, normalize_state, normalize_url, registrable_domain
+from app.normalize import (
+    normalize_address,
+    normalize_name,
+    normalize_phone,
+    normalize_state,
+    normalize_url,
+    normalize_zip,
+    registrable_domain,
+)
 from app.nys_data import (
     NYS_OSM_ATTRIBUTION_URL,
     NYS_OSM_PBF_URL,
@@ -729,6 +738,199 @@ def auto_resolve_legacy_pending_candidates(db, batch_size: int = 250) -> dict[st
     return totals
 
 
+
+def _candidate_site_identity(
+    firm: Firm,
+    candidate: DomainCandidate,
+    site: dict[str, Any],
+    duplicate_name_city: bool = False,
+) -> dict[str, Any]:
+    """Require visible site identity plus corroborating location evidence."""
+    firm_name = normalize_name(firm.name)
+    if len(firm_name) < 8 or len(firm_name.split()) < 2:
+        return {"accepted": False, "reason": "firm_name_too_generic"}
+
+    title = str(site.get("title") or "")
+    headings = [str(item) for item in site.get("headings") or []]
+    description = str(site.get("description") or "")
+    body = str(site.get("text") or "")
+    header_values = [title, description, *headings]
+    header_scores = [
+        fuzz.token_set_ratio(firm_name, normalize_name(value))
+        for value in header_values
+        if normalize_name(value)
+    ]
+    header_score = max(header_scores, default=0)
+    body_normalized = normalize_name(body)
+    body_phrase_match = bool(body_normalized and firm_name in body_normalized)
+    city = normalize_name(firm.city)
+    city_match_on_page = bool(city and len(city) >= 4 and city in body_normalized)
+
+    body_digits = re.sub(r"\\D", "", body)
+    firm_phone = normalize_phone(firm.phone)
+    phone_match_on_page = bool(firm_phone and firm_phone in body_digits)
+    firm_zip = normalize_zip(firm.zip_code)
+    zip_match_on_page = bool(firm_zip and firm_zip in body_digits)
+    address = normalize_address(firm.address)
+    address_match_on_page = bool(
+        address and len(address) >= 10 and fuzz.partial_ratio(address, normalize_address(body) or "") >= 90
+    )
+    page_location_signal = phone_match_on_page or zip_match_on_page or address_match_on_page
+
+    old_evidence = candidate.evidence or {}
+    osm_location_signal = bool(
+        old_evidence.get("phone_match")
+        or old_evidence.get("zip_match")
+        or float(old_evidence.get("address_score") or 0) >= 18
+    )
+    osm_city_match = bool(old_evidence.get("city_match"))
+    prior_location_signal = osm_city_match and osm_location_signal
+    strong_heading = header_score >= 92
+    supported_location = city_match_on_page or page_location_signal or (
+        prior_location_signal and candidate.confidence_score >= 65
+    )
+
+    # Identically named firms in one city need page-level location corroboration.
+    if duplicate_name_city and not page_location_signal:
+        return {
+            "accepted": False,
+            "reason": "duplicate_firm_name_requires_page_level_location_match",
+            "header_score": header_score,
+            "city_match_on_page": city_match_on_page,
+        }
+
+    accepted = (strong_heading and supported_location) or (
+        body_phrase_match and (page_location_signal or (city_match_on_page and prior_location_signal))
+    )
+    return {
+        "accepted": bool(accepted),
+        "reason": "website_content_identity_confirmed" if accepted else "website_content_identity_not_confirmed",
+        "header_score": round(header_score, 2),
+        "body_phrase_match": body_phrase_match,
+        "city_match_on_page": city_match_on_page,
+        "phone_match_on_page": phone_match_on_page,
+        "zip_match_on_page": zip_match_on_page,
+        "address_match_on_page": address_match_on_page,
+        "pages_inspected": int(site.get("pages") or 0),
+        "title": title[:300],
+    }
+
+
+def recheck_skipped_website_candidates(db, limit: int = 1000) -> dict[str, int]:
+    """Content-check saved auto-skipped OSM websites and enqueue only verified firms."""
+    from app.crawler import inspect_candidate_website
+    from app.ingestion import enqueue
+
+    totals = {"checked": 0, "accepted": 0, "rejected_or_uncertain": 0, "unreachable": 0}
+    candidates = db.scalars(
+        select(DomainCandidate)
+        .where(
+            DomainCandidate.review_status == "auto_skipped",
+            DomainCandidate.source == "openstreetmap_geofabrik_ny",
+        )
+        .order_by(DomainCandidate.id)
+        .limit(max(1, min(limit, 5000)))
+    ).all()
+    duplicate_cache: dict[tuple[str, str], bool] = {}
+
+    for index, candidate in enumerate(candidates, start=1):
+        evidence = dict(candidate.evidence or {})
+        if evidence.get("website_recheck", {}).get("completed"):
+            continue
+        firm = db.get(Firm, candidate.firm_id)
+        url = normalize_url(candidate.candidate_url)
+        if not firm or not url or not _is_eligible_firm_website(url):
+            evidence["website_recheck"] = {
+                "completed": True,
+                "accepted": False,
+                "reason": "missing_firm_or_ineligible_website",
+            }
+            candidate.evidence = evidence
+            totals["rejected_or_uncertain"] += 1
+            continue
+
+        try:
+            site = inspect_candidate_website(url, max_pages=3)
+        except Exception as exc:
+            site = {"error": f"{type(exc).__name__}: {exc}"[:500], "pages": 0}
+        totals["checked"] += 1
+        if not site.get("pages"):
+            evidence["website_recheck"] = {
+                "completed": True,
+                "accepted": False,
+                "reason": "website_unreachable_or_not_crawlable",
+                "error": site.get("error"),
+                "blocked": bool(site.get("blocked")),
+            }
+            candidate.evidence = evidence
+            totals["unreachable"] += 1
+        else:
+            name_key = firm.normalized_name or normalize_name(firm.name)
+            city_key = normalize_name(firm.city)
+            cache_key = (name_key, city_key)
+            if cache_key not in duplicate_cache:
+                rows = db.scalars(
+                    select(Firm).where(
+                        Firm.normalized_name == name_key,
+                        Firm.state == "NY",
+                    )
+                ).all()
+                duplicate_cache[cache_key] = sum(
+                    1 for item in rows if normalize_name(item.city) == city_key
+                ) > 1
+            match = _candidate_site_identity(
+                firm, candidate, site, duplicate_name_city=duplicate_cache[cache_key]
+            )
+            evidence["website_recheck"] = {"completed": True, **match}
+            candidate.evidence = evidence
+
+            if match["accepted"]:
+                domain_name = registrable_domain(url)
+                domain = db.scalar(
+                    select(Domain).where(
+                        Domain.firm_id == firm.id,
+                        Domain.registrable_domain == domain_name,
+                    )
+                )
+                if domain is None:
+                    domain = Domain(
+                        firm_id=firm.id,
+                        domain=domain_name,
+                        registrable_domain=domain_name,
+                        website_url=url,
+                        discovery_source=candidate.source,
+                        confidence_score=max(candidate.confidence_score, float(match.get("header_score") or 0)),
+                        verification_status="verified",
+                        verification_evidence=evidence,
+                    )
+                    db.add(domain)
+                    db.flush()
+                else:
+                    domain.website_url = url
+                    domain.verification_status = "verified"
+                    domain.verification_evidence = evidence
+                candidate.review_status = "accepted"
+                candidate.reviewed_at = utcnow()
+                enqueue(
+                    db,
+                    f"crawl:{domain.id}:content-verified:{candidate.id}",
+                    "crawl",
+                    firm_id=firm.id,
+                    domain_id=domain.id,
+                    priority=85,
+                )
+                totals["accepted"] += 1
+            else:
+                totals["rejected_or_uncertain"] += 1
+
+        if index % 10 == 0:
+            db.commit()
+
+    db.commit()
+    log.info("Skipped website candidate recheck finished: %s", totals)
+    return totals
+
+
 def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
     """Match NY-office attorney/company records to the public New York OSM extract."""
     try:
@@ -811,6 +1013,13 @@ def enrich_nys_firms_from_osm(db, source_import_id: int) -> dict[str, int]:
             download_nys_osm_pbf(pbf_path)
         totals["osm_law_offices"] = scan_osm_law_offices(pbf_path, process_office)
         db.commit()
+        from app.ingestion import enqueue
+        enqueue(
+            db,
+            f"recheck-skipped-osm-candidates:{source_import_id}",
+            "recheck_skipped_domains",
+            priority=75,
+        )
         source_import = db.get(SourceImport, source_import_id)
         if source_import is not None:
             source_import.status = "completed"
