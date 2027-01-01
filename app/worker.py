@@ -139,6 +139,10 @@ def process_job(db,job):
         from app.nys_source import auto_resolve_legacy_pending_candidates
 
         return auto_resolve_legacy_pending_candidates(db)
+    if job.job_type == "recheck_skipped_domains":
+        from app.nys_source import recheck_skipped_website_candidates
+
+        return recheck_skipped_website_candidates(db)
     if job.job_type == "crawl":
         domain = db.get(Domain, job.domain_id)
         if not domain:
@@ -217,9 +221,38 @@ def _queue_legacy_candidate_resolution() -> None:
         db.close()
 
 
+
+def _queue_skipped_candidate_recheck() -> None:
+    """Queue one checkpointed pass over legacy skipped OSM website candidates."""
+    db = SessionLocal()
+    try:
+        candidate_id = db.scalar(
+            select(DomainCandidate.id)
+            .where(
+                DomainCandidate.review_status == "auto_skipped",
+                DomainCandidate.source == "openstreetmap_geofabrik_ny",
+            )
+            .limit(1)
+        )
+        if candidate_id is not None:
+            enqueue(
+                db,
+                "recheck-skipped-osm-candidates:legacy-v1",
+                "recheck_skipped_domains",
+                priority=75,
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+        log.exception("Could not queue skipped website candidate recheck")
+    finally:
+        db.close()
+
+
 def main():
     worker_id=f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"; log.info("Worker started: %s",worker_id)
     _queue_legacy_candidate_resolution()
+    _queue_skipped_candidate_recheck()
     while True:
         try:
             if not run_once(worker_id): time.sleep(settings.worker_poll_seconds)
