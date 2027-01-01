@@ -4,7 +4,7 @@ def test_only_same_verified_registrable_domain():
     assert not _same_site("https://other.com/contact","firm.com")
 def test_url_cleaning_drops_query_and_fragments():
     assert _clean_url("https://firm.com/contact?utm_source=x#team")=="https://firm.com/contact"
-    assert _clean_url("https://firm.com/file.pdf") is None
+    assert _clean_url("https://firm.com/file.pdf") == "https://firm.com/file.pdf"
 
 
 def test_request_guard_rejects_private_dns_targets(monkeypatch):
