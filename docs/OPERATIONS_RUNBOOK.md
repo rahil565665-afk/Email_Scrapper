@@ -83,7 +83,7 @@ The NYS OSM enrichment completion log includes counters such as:
 Interpret the stages separately:
 - Firms imported but zero domains: enrichment has not completed, no candidate office websites were found, or matching did not accept any domain.
 - Domains accepted but zero emails: crawl jobs still need to run, sites may be inaccessible, or pages may not publish an email.
-- Auto-skipped candidates: these did not meet the evidence rules, so the crawler did not visit them. They do not require action.
+- Auto-skipped candidates: these did not meet the initial matching rules. A separate worker job now revisits saved OSM candidates, inspects up to three robots-allowed homepage/contact pages, and promotes a candidate only when page identity and location evidence support the association. Candidates that remain ambiguous or inaccessible stay skipped; no manual approval is required.
 - Emails found: inspect source-page evidence and validation status before exporting.
 
 An OSM `email` tag is included in enrichment diagnostics; it should not be treated as a stored email result unless code is deliberately extended and tested to persist that tag with provenance.
