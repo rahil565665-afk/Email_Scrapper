@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     crawl_request_delay_seconds: float = 2.0
     crawl_timeout_seconds: float = 15.0
     crawl_max_response_bytes: int = 3_145_728
+    crawl_pdf_max_pages: int = 25
     crawl_max_redirects: int = 5
     crawl_user_agent: str = "LawFirmResearchBot/1.0 (+mailto:operator@example.com)"
     crawl_global_concurrency: int = 10
