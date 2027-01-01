@@ -102,3 +102,18 @@ def test_pdf_text_extraction_is_page_bounded(monkeypatch):
     monkeypatch.setattr(crawler, "PdfReader", FakePdfReader)
     monkeypatch.setattr(crawler.settings, "crawl_pdf_max_pages", 1)
     assert crawler._extract_pdf_text(b"fake-pdf") == "contact@firmexample.com"
+
+
+
+def test_common_contact_paths_respect_robots_and_same_domain():
+    from app.crawler import _common_contact_urls
+
+    class Robots:
+        def can_fetch(self, _agent, url):
+            return not url.endswith("/people")
+
+    urls = _common_contact_urls("https://firm.example/", "firm.example", Robots())
+    assert "https://firm.example/contact" in urls
+    assert "https://firm.example/attorneys" in urls
+    assert "https://firm.example/people" not in urls
+    assert all(url.startswith("https://firm.example/") for url in urls)
