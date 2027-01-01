@@ -6,12 +6,12 @@ from urllib.parse import unquote
 from bs4 import BeautifulSoup
 
 EMAIL_RE = re.compile(
-    r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}(?![A-Z0-9.-])",
+    r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![A-Z0-9.-])",
     re.IGNORECASE,
 )
 OBFUSCATED_RE = re.compile(
-    r"(?i)([a-z0-9._%+-]+)\\s*(?:\\[at\\]|\\(at\\)|\\s+at\\s+)\\s*"
-    r"([a-z0-9.-]+)\\s*(?:\\[dot\\]|\\(dot\\)|\\s+dot\\s+)\\s*([a-z]{2,})"
+    r"(?i)([a-z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\s+at\s+)\s*"
+    r"([a-z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\s+dot\s+)\s*([a-z]{2,})"
 )
 
 
@@ -33,13 +33,13 @@ def classify_email(email: str) -> str:
         return "client_intake"
     if local in {"billing", "accounts", "careers", "hr", "media", "press"}:
         return "departmental"
-    if "." in local or re.search(r"\\d", local):
+    if "." in local or re.search(r"\d", local):
         return "named_professional"
     return "unclassified"
 
 
 def _clean_email(raw: str) -> str | None:
-    value = unquote(html.unescape(raw)).strip().strip(".,;:<>\\\"'()[]{}")
+    value = unquote(html.unescape(raw)).strip().strip(".,;:<>\\"'()[]{}")
     value = value.replace("mailto:", "").split("?", 1)[0].strip().lower()
     if len(value) > 320 or ".." in value or value.count("@") != 1:
         return None
