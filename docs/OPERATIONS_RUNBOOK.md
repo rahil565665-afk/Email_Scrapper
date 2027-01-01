@@ -51,7 +51,7 @@ No paid API credential is required for the core NYS/Socrata + Geofabrik OSM work
 
 ## 4. Monitor the pipeline
 
-The crawler visits at most `CRAWL_MAX_PAGES` pages per job (default 8). When allowed same-domain URLs remain queued at the end of a batch, the worker automatically queues a continuation job. The worker should therefore keep processing the site's eligible sitemap/internal pages in bounded batches until the URL queue is exhausted.
+The crawler visits at most `CRAWL_MAX_PAGES` pages per job (default 8). When allowed same-domain URLs remain queued at the end of a batch, the worker automatically queues a continuation job. The worker should therefore keep processing the site's eligible sitemap/internal pages in bounded batches until the URL queue is exhausted. Public PDF pages found through a sitemap or internal link are eligible for bounded text extraction, up to `CRAWL_PDF_MAX_PAGES` (default 25).
 
 Follow current worker logs:
 
