@@ -7,3 +7,27 @@ def test_extracts_mailto_visible_and_obfuscated():
     assert "contact@firmexample.com" in found
     assert "intake@firmexample.com" in found
     assert found["info@firmexample.com"].extraction_method=="mailto"
+
+
+
+def test_extracts_email_from_data_attributes_and_html_source():
+    html = """
+    <div data-email="contact@firmexample.com" aria-label="Email intake@firmexample.com"></div>
+    <script>window.publicContact = "office@firmexample.com";</script>
+    """
+    found = {item.normalized_email: item for item in extract_emails(html)}
+    assert "contact@firmexample.com" in found
+    assert "intake@firmexample.com" in found
+    assert "office@firmexample.com" in found
+
+
+def test_extracts_cloudflare_obfuscated_email():
+    email = "contact@firmexample.com"
+    key = 0x42
+    encoded = bytes([key, *(ord(char) ^ key for char in email)]).hex()
+    found = {
+        item.normalized_email: item
+        for item in extract_emails(f'<a class="__cf_email__" data-cfemail="{encoded}">email</a>')
+    }
+    assert email in found
+    assert found[email].extraction_method == "cloudflare_obfuscation"
