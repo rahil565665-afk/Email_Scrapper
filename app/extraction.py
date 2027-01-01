@@ -39,7 +39,7 @@ def classify_email(email: str) -> str:
 
 
 def _clean_email(raw: str) -> str | None:
-    value = unquote(html.unescape(raw)).strip().strip(".,;:<>\\"'()[]{}")
+    value = unquote(html.unescape(raw)).strip().strip(".,;:<>\"'()[]{}")
     value = value.replace("mailto:", "").split("?", 1)[0].strip().lower()
     if len(value) > 320 or ".." in value or value.count("@") != 1:
         return None
