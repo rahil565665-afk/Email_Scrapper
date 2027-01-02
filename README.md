@@ -32,6 +32,7 @@ The README is the operator quick-start. The following documents provide the deep
 - Extraction from `mailto`, visible text, JSON-LD, common obfuscations, Cloudflare email protection, contact metadata attributes, source markup, and bounded public PDF text.
 - Automatic second-stage content verification of previously skipped OSM website candidates, with page-level identity and location checks before crawling.
 - Strict syntax/DNS/explicit-MX filtering; at most one preferred, source-backed contact email per website; no SMTP mailbox probing.
+- Fast-first crawling: check common contact pages before optional sitemap/Common Crawl expansion, stop after the first syntax/DNS/MX-qualified address, and skip repeat crawls for websites that already have one.
 - Dashboard, audit/error views, suppression list, firm deletion, and streaming CSV export.
 - SSRF guardrails for crawl requests and redirect hops, including blocking internal/non-public IP targets.
 
@@ -170,6 +171,9 @@ docker compose up -d --force-recreate api worker
 
 # Add a second worker after confirming the first worker is stable
 docker compose up -d --scale worker=2
+```
+
+A second worker processes a different website in parallel; the queue still prevents two workers from crawling the same website at once. This increases overall multi-site throughput, not the request rate to any single firm's website. Watch Docker memory/CPU and PostgreSQL load before adding more workers. Keep the configured per-site request delay and robots policy intact.
 
 # Stop the application but KEEP database and uploaded files
 docker compose down
