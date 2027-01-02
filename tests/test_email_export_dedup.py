@@ -116,3 +116,14 @@ def test_same_email_can_remain_associated_with_two_distinct_firms(db_session):
     rows = db_session.execute(_email_observation_statement()).all()
     assert len(rows) == 2
     assert {row[2].name for row in rows} == {"Smith Law", "Jones Law"}
+
+
+
+def test_csv_safe_cell_neutralizes_spreadsheet_formulas():
+    from app.main import _csv_safe_cell
+
+    assert _csv_safe_cell("=HYPERLINK(\"https://example.com\")") == "'=HYPERLINK(\"https://example.com\")"
+    assert _csv_safe_cell("  +1+1") == "'  +1+1"
+    assert _csv_safe_cell("@SUM(A1:A2)") == "'@SUM(A1:A2)"
+    assert _csv_safe_cell("contact@lawfirm.com") == "contact@lawfirm.com"
+    assert _csv_safe_cell(42) == 42
