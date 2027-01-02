@@ -38,6 +38,7 @@ PAGE_SIZE = 50_000
 MAX_NYS_ROWS = 1_000_000
 MAX_OSM_BYTES = 2 * 1024 * 1024 * 1024
 MAX_SKIPPED_WEBSITE_RECHECK_ATTEMPTS = 5
+WEBSITE_IDENTITY_CHECK_VERSION = 2
 
 def _is_eligible_firm_website(url: str | None) -> bool:
     """Use the shared policy for public firm websites, not profiles/directories."""
@@ -908,14 +909,31 @@ def recheck_skipped_website_candidates(
             evidence = dict(candidate.evidence or {})
             prior_check = dict(evidence.get("website_recheck") or {})
             if prior_check.get("completed"):
-                # A later explicit recheck job may retry a transient failure once
-                # more, but never beyond the finite site-inspection attempt cap.
                 attempts_so_far = int(prior_check.get("attempts") or 0)
+                reason = prior_check.get("reason")
+                identity_rules_outdated = (
+                    reason == "website_content_identity_not_confirmed"
+                    and int(prior_check.get("identity_check_version") or 0)
+                    < WEBSITE_IDENTITY_CHECK_VERSION
+                )
                 retry_exhausted_transient = (
-                    prior_check.get("reason") == "transient_failure_retry_exhausted"
+                    reason == "transient_failure_retry_exhausted"
                     and attempts_so_far < MAX_SKIPPED_WEBSITE_RECHECK_ATTEMPTS
                 )
-                if not retry_exhausted_transient:
+                # Older rows predate attempt counters. Reopen only recognizably
+                # transient network failures, not 403s or cross-domain redirects.
+                old_error = str(prior_check.get("error") or "").casefold()
+                legacy_transient_markers = (
+                    "timed out", "timeout", "ssl", "tls", "could not resolve",
+                    "no address associated", "handshake failure", "connection reset",
+                    "connection refused",
+                )
+                legacy_transient = (
+                    reason == "website_unreachable_or_not_crawlable"
+                    and attempts_so_far == 0
+                    and any(marker in old_error for marker in legacy_transient_markers)
+                )
+                if not (identity_rules_outdated or retry_exhausted_transient or legacy_transient):
                     continue
                 prior_check["completed"] = False
 
@@ -992,7 +1010,11 @@ def recheck_skipped_website_candidates(
             match = _candidate_site_identity(
                 firm, candidate, site, duplicate_name_city=duplicate_cache[cache_key]
             )
-            evidence["website_recheck"] = {"completed": True, **match}
+            evidence["website_recheck"] = {
+                "completed": True,
+                "identity_check_version": WEBSITE_IDENTITY_CHECK_VERSION,
+                **match,
+            }
             candidate.evidence = evidence
 
             if match["accepted"]:
