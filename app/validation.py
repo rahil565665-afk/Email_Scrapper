@@ -35,12 +35,19 @@ def _resolve_domain_mail_route(domain: str, timeout: float) -> EmailValidation:
     resolver.lifetime = timeout
     resolver.timeout = timeout
     try:
-        answers = resolver.resolve(key, "MX")
+        answers = list(resolver.resolve(key, "MX"))
         exchanges = [str(record.exchange).rstrip(".") for record in answers]
-        if exchanges == [""] or "" in exchanges:
+        # A valid Null MX is a single MX record with preference 0 and the
+        # root exchange ("."). A root record alongside a real MX must not
+        # cause a domain with a working mail route to be rejected.
+        if any(exchanges):
+            result = EmailValidation("valid", "resolved", "mx_found")
+        elif len(answers) == 1 and int(getattr(answers[0], "preference", 0)) == 0:
             result = EmailValidation("valid", "resolved", "null_mx")
         else:
-            result = EmailValidation("valid", "resolved", "mx_found")
+            # An empty or malformed MX RRset is inconclusive, not proof of
+            # a deliverable mail route.
+            return EmailValidation("valid", "unknown", "unknown")
     except dns.resolver.NoAnswer:
         # SMTP may use implicit MX via A/AAAA only if no explicit MX exists.
         try:
