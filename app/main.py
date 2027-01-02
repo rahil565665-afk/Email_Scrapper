@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import FastAPI, Depends, File, Form, Header, HTTPException, UploadFile, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import SessionLocal, get_db
@@ -331,19 +331,7 @@ def stats(db:Session=Depends(get_db)):
         "auto_skipped_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="auto_skipped")) or 0,
         "crawled_domains":db.scalar(select(func.count(func.distinct(Domain.id))).join(CrawlJob, CrawlJob.domain_id==Domain.id).where(CrawlJob.status=="completed",CrawlJob.job_type=="crawl")) or 0,
         "emails":db.scalar(
-            select(func.count(func.distinct(Email.id))).where(
-                Email.syntax_status == "valid",
-                Email.mx_status == "mx_found",
-                ~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)),
-                *[
-                    condition
-                    for blocked_domain in NON_BUSINESS_EMAIL_DOMAINS
-                    for condition in (
-                        ~Email.normalized_email.like(f"%@{blocked_domain}"),
-                        ~Email.normalized_email.like(f"%@%.{blocked_domain}"),
-                    )
-                ],
-            )
+            select(func.count()).select_from(_email_observation_statement().subquery())
         ) or 0,
         "observations":count(EmailObservation),"suppressed":count(SuppressionEntry),
         "jobs":grouped,"failed_jobs":grouped.get("failed",0),"pipeline_mode":pipeline_mode(db)
@@ -431,20 +419,7 @@ def review_candidate(candidate_id:int,decision:str,db:Session=Depends(get_db)):
     db.commit(); return {"status":row.review_status}
 
 def _email_observation_statement():
-    """Return one high-confidence address per actual website/domain."""
-    ranked_observations = (
-        select(
-            EmailObservation.id.label("observation_id"),
-            func.row_number()
-            .over(
-                partition_by=(EmailObservation.email_id, Domain.registrable_domain),
-                order_by=(EmailObservation.first_seen.asc(), EmailObservation.id.asc()),
-            )
-            .label("observation_rank"),
-        )
-        .join(Domain, Domain.id == EmailObservation.domain_id)
-        .subquery()
-    )
+    """Return at most one MX-verified contact address per registrable website."""
     blocked_domain_filters = []
     for blocked_domain in NON_BUSINESS_EMAIL_DOMAINS:
         blocked_domain_filters.extend(
@@ -453,18 +428,59 @@ def _email_observation_statement():
                 ~Email.normalized_email.like(f"%@%.{blocked_domain}"),
             )
         )
+
+    # Remove suppressed addresses before ranking; otherwise a suppressed
+    # first-choice contact could hide a different eligible address for the site.
+    eligible_email_filters = [
+        Email.syntax_status == "valid",
+        Email.dns_status == "resolved",
+        Email.mx_status == "mx_found",
+        ~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)),
+        *blocked_domain_filters,
+    ]
+    category_priority = case(
+        (EmailObservation.email_category == "general_business", 0),
+        (EmailObservation.email_category == "client_intake", 1),
+        (EmailObservation.email_category == "unclassified", 2),
+        (EmailObservation.email_category == "departmental", 3),
+        (EmailObservation.email_category == "named_professional", 4),
+        else_=5,
+    )
+    extraction_priority = case(
+        (EmailObservation.extraction_method == "mailto", 0),
+        (EmailObservation.extraction_method == "cloudflare_obfuscation", 1),
+        (EmailObservation.extraction_method == "json_ld", 2),
+        else_=3,
+    )
+    ranked_observations = (
+        select(
+            EmailObservation.id.label("observation_id"),
+            func.row_number()
+            .over(
+                partition_by=Domain.registrable_domain,
+                order_by=(
+                    category_priority,
+                    EmailObservation.confidence_score.desc(),
+                    extraction_priority,
+                    EmailObservation.first_seen.asc(),
+                    Email.normalized_email.asc(),
+                    EmailObservation.id.asc(),
+                ),
+            )
+            .label("observation_rank"),
+        )
+        .join(Email, Email.id == EmailObservation.email_id)
+        .join(Domain, Domain.id == EmailObservation.domain_id)
+        .where(*eligible_email_filters)
+        .subquery()
+    )
     return (
         select(Email, EmailObservation, Firm, Domain)
         .join(EmailObservation, EmailObservation.email_id == Email.id)
         .join(ranked_observations, ranked_observations.c.observation_id == EmailObservation.id)
         .join(Firm, Firm.id == EmailObservation.firm_id)
         .join(Domain, Domain.id == EmailObservation.domain_id)
-        .where(
-            ranked_observations.c.observation_rank == 1,
-            Email.syntax_status == "valid",
-            Email.mx_status == "mx_found",
-            *blocked_domain_filters,
-        )
+        .where(ranked_observations.c.observation_rank == 1)
     )
 
 
