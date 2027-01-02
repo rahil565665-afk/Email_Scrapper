@@ -121,3 +121,45 @@ def test_postgres_workers_create_singleton_pipeline_state_safely(postgres_sessio
     with postgres_sessions() as db:
         assert db.query(PipelineState).count() == 1
         assert db.query(CrawlJob).filter(CrawlJob.status == "running").count() == 2
+
+
+def test_postgres_serializes_crawls_for_same_registrable_website(postgres_sessions):
+    with postgres_sessions() as db:
+        db.add(PipelineState(id=1, mode="running"))
+        domains = []
+        for suffix in ("same-site-a", "same-site-b"):
+            firm, _ = _create_firm_and_domain(db, suffix)
+            domain = Domain(
+                firm_id=firm.id,
+                domain="shared-registrable.example",
+                registrable_domain="shared-registrable.example",
+                website_url="https://shared-registrable.example",
+                discovery_source="postgres-integration-test",
+                verification_status="verified",
+            )
+            db.add(domain)
+            db.flush()
+            domains.append(domain)
+        for number, domain in enumerate(domains, start=1):
+            db.add(
+                CrawlJob(
+                    dedupe_key=f"postgres-shared-website:{number}",
+                    job_type="crawl",
+                    firm_id=domain.firm_id,
+                    domain_id=domain.id,
+                    status="queued",
+                )
+            )
+        db.commit()
+
+    with postgres_sessions() as db:
+        first = claim_next_job(db, "same-site-worker-a")
+    with postgres_sessions() as db:
+        second = claim_next_job(db, "same-site-worker-b")
+
+    assert first is not None
+    assert second is None
+
+    with postgres_sessions() as db:
+        jobs = db.query(CrawlJob).filter(CrawlJob.job_type == "crawl").all()
+        assert sorted(job.status for job in jobs) == ["queued", "running"]
