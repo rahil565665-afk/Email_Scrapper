@@ -269,7 +269,7 @@ def _queue_skipped_candidate_recheck() -> None:
 
 
 def refresh_verified_domain_crawls(db) -> dict[str, int]:
-    """Requeue completed URLs and refresh already verified websites once."""
+    """Requeue completed URLs and refresh verified sites idempotently."""
     totals = {"domains_checked": 0, "crawl_jobs_queued": 0, "active_jobs_reused": 0}
     domains = db.scalars(
         select(Domain).where(Domain.verification_status == "verified").order_by(Domain.id)
@@ -281,6 +281,11 @@ def refresh_verified_domain_crawls(db) -> dict[str, int]:
             .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "completed")
             .values(status="queued", last_error=None)
         )
+
+        refresh_key = f"crawl:{domain.id}:email-quality-refresh:v1"
+        refresh_job = db.scalar(
+            select(CrawlJob).where(CrawlJob.dedupe_key == refresh_key)
+        )
         active_job = db.scalar(
             select(CrawlJob.id).where(
                 CrawlJob.domain_id == domain.id,
@@ -290,12 +295,30 @@ def refresh_verified_domain_crawls(db) -> dict[str, int]:
         )
         if active_job:
             totals["active_jobs_reused"] += 1
+        elif refresh_job is not None:
+            # A retried global refresh may encounter a child job that completed
+            # before the global sweep failed. URLs were just requeued above, so
+            # the completed child must be made claimable again.
+            refresh_job.status = "queued"
+            refresh_job.attempts = 0
+            refresh_job.worker_id = None
+            refresh_job.lease_expires_at = None
+            refresh_job.next_retry_at = None
+            refresh_job.started_at = None
+            refresh_job.completed_at = None
+            refresh_job.last_error = None
+            totals["crawl_jobs_queued"] += 1
         else:
             enqueue(
-                db, f"crawl:{domain.id}:email-quality-refresh:v1", "crawl",
-                firm_id=domain.firm_id, domain_id=domain.id, priority=75,
+                db,
+                refresh_key,
+                "crawl",
+                firm_id=domain.firm_id,
+                domain_id=domain.id,
+                priority=75,
             )
             totals["crawl_jobs_queued"] += 1
+
         if index % 25 == 0:
             db.commit()
     db.commit()
