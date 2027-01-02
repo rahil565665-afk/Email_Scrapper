@@ -77,6 +77,42 @@ def _clean_url(url):
     if any(x in p.path.lower() for x in ("/login","/wp-admin","/calendar","/events/")): return None
     return p._replace(query="",fragment="").geturl()
 
+
+def _crawl_link_priority(url: str, link_text: str = "") -> int:
+    """Rank public firm pages so contact details are tried before attorney bios."""
+    segments = [part.casefold() for part in urlparse(url).path.split("/") if part]
+    visible = (link_text or "").casefold()
+    path = "/".join(segments)
+    signal = f"{visible} {path}"
+
+    if any(term in signal for term in ("contact", "get-in-touch", "email")):
+        return 250
+    if any(term in signal for term in ("about", "our-firm", "the-firm")):
+        return 220
+    if any(term in signal for term in ("office", "location")):
+        return 205
+    if "firm" in visible:
+        return 190
+
+    directory_segments = {
+        "attorney", "attorneys", "our-attorneys", "lawyer", "lawyers",
+        "team", "our-team", "people", "staff", "professionals",
+    }
+    directory_indexes = [
+        index for index, segment in enumerate(segments)
+        if segment in directory_segments
+    ]
+    if directory_indexes:
+        # Individual bios such as /attorneys/jane-doe remain eligible, but
+        # cannot outrank the firm's actual contact/about pages.
+        if any(index < len(segments) - 1 for index in directory_indexes):
+            return 95
+        return 175
+    if any(term in visible for term in ("attorney", "lawyer", "team", "staff", "people")):
+        return 160
+    return 0
+
+
 def _get_limited(client,url,limit):
     # Stream response bodies so an unexpectedly large page cannot exhaust worker memory.
     with client.stream("GET",url) as response:
@@ -252,7 +288,6 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
             queue = [start]
             queued = {start}
             visited = set()
-            contact_terms = ("contact", "about", "attorney", "lawyer", "team", "staff", "our-firm", "people")
             text_parts = []
             headings = []
             while queue and len(visited) < max(1, min(max_pages, 3)):
@@ -304,16 +339,19 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
                 if body:
                     text_parts.append(body[:18_000])
                 result["pages"] = len(visited)
+                candidate_links: dict[str, int] = {}
                 for anchor in soup.select("a[href]"):
                     href = _clean_url(urljoin(final_url, anchor.get("href", "")))
                     if not href or href in queued or not _same_site(href, base):
                         continue
-                    signal = (anchor.get_text(" ", strip=True) + " " + anchor.get("href", "")).casefold()
-                    if any(term in signal for term in contact_terms):
-                        queue.append(href)
-                        queued.add(href)
-                        if len(queue) >= 8:
-                            break
+                    priority = _crawl_link_priority(href, anchor.get_text(" ", strip=True))
+                    if priority:
+                        candidate_links[href] = max(candidate_links.get(href, 0), priority)
+                for href, _priority in sorted(
+                    candidate_links.items(), key=lambda item: (-item[1], item[0])
+                )[:8]:
+                    queue.append(href)
+                    queued.add(href)
             result["headings"] = headings[:20]
             result["text"] = " ".join(text_parts)[:50_000]
             return result
@@ -458,16 +496,27 @@ def crawl_verified_domain(db,domain):
             select(CrawlUrl).where(CrawlUrl.domain_id == domain.id, CrawlUrl.url == start)
         )
         if start_row is None:
-            db.add(CrawlUrl(domain_id=domain.id, url=start, depth=0, priority=120, status="queued"))
+            db.add(CrawlUrl(domain_id=domain.id, url=start, depth=0, priority=260, status="queued"))
             db.commit()
         # Check high-signal contact paths first. Sitemaps can be slow or contain
         # hundreds of URLs, so they are added only after the quick first-page pass
         # has not produced a fully validated address.
-        seed_urls = [(url, 100) for url in _common_contact_urls(root, base, robots)]
+        seed_urls = [(url, _crawl_link_priority(url) or 150) for url in _common_contact_urls(root, base, robots)]
         for seed_url, priority in seed_urls:
             stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
                 domain_id=domain.id,url=seed_url,depth=1,priority=priority,status="queued")
             db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
+        # Re-rank existing queued rows too. Older versions gave all matching
+        # internal links the same priority, which can leave attorney bios ahead
+        # of contact pages in an already-populated database.
+        queued_rows = db.scalars(
+            select(CrawlUrl).where(
+                CrawlUrl.domain_id == domain.id,
+                CrawlUrl.status == "queued",
+            )
+        ).all()
+        for queued_row in queued_rows:
+            queued_row.priority = _crawl_link_priority(queued_row.url) or 50
         db.commit()
         pages=0
         page_requests=0
@@ -488,7 +537,7 @@ def crawl_verified_domain(db,domain):
                     sitemap_seconds += time.monotonic()-sitemap_started
                     for sitemap_url in sitemap_urls:
                         stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
-                            domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
+                            domain_id=domain.id,url=sitemap_url,depth=1,priority=_crawl_link_priority(sitemap_url) or 50,status="queued")
                         db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
                     db.commit()
                     row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc(),CrawlUrl.id.asc()).limit(1))
@@ -520,14 +569,22 @@ def crawl_verified_domain(db,domain):
                 row.status="failed"; row.last_error="Too many redirects"; db.commit(); continue
             except httpx.HTTPError as exc:
                 fetch_seconds += time.monotonic()-fetch_started
-                row.status="queued"; row.last_error=str(exc)[:1000]; db.commit()
-                raise CrawlError(str(exc),True,category="network_error") from exc
+                # Isolate a broken page so it cannot repeatedly block the
+                # firm's other queued contact pages.
+                row.status = "failed"
+                row.last_error = f"{type(exc).__name__}: {exc}"[:1000]
+                db.commit()
+                continue
             except CrawlError as exc:
                 fetch_seconds += time.monotonic()-fetch_started
                 row.last_error = str(exc)[:1000]
-                row.status = "queued" if exc.retryable else "skipped"
+                # Rate limiting remains a site-level retry. Other request
+                # failures are isolated to this URL so remaining pages run.
+                row.status = "queued" if exc.category == "http_429" else (
+                    "failed" if exc.retryable else "skipped"
+                )
                 db.commit()
-                if exc.retryable:
+                if exc.category == "http_429":
                     raise
                 continue
             if response.status_code==429:
@@ -542,8 +599,11 @@ def crawl_verified_domain(db,domain):
                 db.commit()
                 continue
             if response.status_code>=500:
-                row.status="queued"; row.last_http_status=response.status_code; db.commit()
-                raise CrawlError(f"Server error HTTP {response.status_code}",True,category="http_5xx")
+                row.status="failed"
+                row.last_http_status=response.status_code
+                row.last_error=f"Server error HTTP {response.status_code}"
+                db.commit()
+                continue
             row.last_http_status=response.status_code
             final_url=str(response.url)
             ctype=response.headers.get("content-type","").split(";")[0].lower()
@@ -639,27 +699,21 @@ def crawl_verified_domain(db,domain):
                 sitemap_seconds += time.monotonic()-sitemap_started
                 for sitemap_url in sitemap_urls:
                     stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
-                        domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
+                        domain_id=domain.id,url=sitemap_url,depth=1,priority=_crawl_link_priority(sitemap_url) or 50,status="queued")
                     db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
-            next_urls=[]
+            next_urls: dict[str, int] = {}
             if page_soup is not None and row.depth < settings.crawl_max_depth:
-                high_signal_terms = (
-                    "contact", "about", "attorney", "lawyer", "team", "staff",
-                    "people", "office", "location", "our-firm", "firm",
-                )
                 for anchor in page_soup.select("a[href]"):
                     target = _clean_url(urljoin(final_url, anchor.get("href", "")))
                     if not target or not _same_site(target, base):
                         continue
-                    link_text = (
-                        anchor.get_text(" ", strip=True) + " " + anchor.get("href", "")
-                    ).casefold()
-                    if not any(term in link_text for term in high_signal_terms):
-                        continue
-                    next_urls.append((target, 150))
-                    if len(next_urls) >= 30:
-                        break
-            for target,priority in next_urls:
+                    priority = _crawl_link_priority(target, anchor.get_text(" ", strip=True))
+                    if priority:
+                        next_urls[target] = max(next_urls.get(target, 0), priority)
+            prioritized_urls = sorted(
+                next_urls.items(), key=lambda item: (-item[1], item[0])
+            )[:30]
+            for target,priority in prioritized_urls:
                 stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
                     domain_id=domain.id,url=target,depth=row.depth+1,priority=priority,status="queued")
                 db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
