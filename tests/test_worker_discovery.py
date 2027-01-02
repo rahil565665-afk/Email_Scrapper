@@ -155,3 +155,21 @@ def test_blocked_crawl_does_not_schedule_continuation(db_session, monkeypatch):
 
     assert result["blocked"] is True
     assert db_session.query(CrawlJob).filter_by(domain_id=domain.id).count() == 0
+
+
+
+def test_worker_schedules_delayed_recheck_after_transient_failures(db_session, monkeypatch):
+    monkeypatch.setattr(
+        "app.nys_source.recheck_skipped_website_candidates",
+        lambda _db: {"checked": 1, "retryable": 1},
+    )
+    job = SimpleNamespace(job_type="recheck_skipped_domains", id=98765)
+
+    result = worker.process_job(db_session, job)
+
+    retry = db_session.query(CrawlJob).filter_by(
+        dedupe_key="recheck-skipped-osm-candidates:retry:98765"
+    ).one()
+    assert result["retryable"] == 1
+    assert retry.status == "queued"
+    assert retry.next_retry_at is not None
