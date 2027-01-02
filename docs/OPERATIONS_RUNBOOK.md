@@ -55,7 +55,7 @@ The crawler visits at most `CRAWL_MAX_PAGES` pages per job (default 20). When al
 
 ### Fast path and latency diagnostics
 
-The crawler checks common contact/team paths first. It does not fetch a sitemap before that first pass. By default it starts sitemap fallback after four unsuccessful pages; sitemap lookup is capped at 4 seconds per document, 2 documents, and 50 candidate URLs. As soon as one address passes syntax, DNS resolution, and explicit MX validation, it saves the page evidence and stops crawling that website. Websites with an existing unsuppressed qualifying email are skipped on later refreshes without making HTTP requests. Optional Common Crawl URL-index lookup is deferred until the ordinary crawl found no qualifying address.
+The crawler checks common contact/team paths first. It does not fetch a sitemap before that first pass. By default it starts sitemap fallback after four unsuccessful pages; sitemap lookup is capped at 4 seconds per document, 2 documents, and 50 candidate URLs. As soon as one address passes syntax, DNS resolution, and explicit MX validation, it saves the page evidence and stops crawling that website. Websites with an existing unsuppressed qualifying email are skipped on later refreshes without making HTTP requests. Optional Common Crawl URL-index lookup is deferred until the ordinary crawl found no qualifying address and all normal queued pages for that site have been processed.
 
 The first page request has no artificial sleep; subsequent page requests to that same website still respect `CRAWL_REQUEST_DELAY_SECONDS`. Robots rules, same-site/SSRF checks, response limits, and DNS/MX requirements are unchanged.
 
@@ -81,7 +81,7 @@ docker compose up -d --scale worker=2
 docker compose ps
 ```
 
-The database queue permits different websites to run in parallel, while only one active crawl per website is allowed. This improves total list throughput; it does not send parallel requests to the same firm's site. Add workers gradually and watch CPU, RAM, database connections, and network use.
+The database queue permits different websites to run in parallel, while only one active crawl per registrable website is allowed—even when multiple firm records point to that same site. This improves total list throughput; it does not send parallel requests to the same firm's site. Add workers gradually and watch CPU, RAM, database connections, and network use.
 
 Follow current worker logs:
 
