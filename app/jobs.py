@@ -23,26 +23,106 @@ def renew_lease(db:Session,job_id:int,worker_id:str)->bool:
     result=db.execute(update(CrawlJob).where(CrawlJob.id==job_id,CrawlJob.worker_id==worker_id,CrawlJob.status=="running")
         .values(lease_expires_at=utcnow()+timedelta(seconds=settings.worker_lease_seconds)))
     db.commit(); return bool(result.rowcount)
-def claim_next_job(db:Session,worker_id:str)->CrawlJob|None:
-    now=utcnow()
-    expired=db.scalars(select(CrawlJob).where(CrawlJob.status=="running",CrawlJob.lease_expires_at<now)).all()
+def claim_next_job(db: Session, worker_id: str) -> CrawlJob | None:
+    now = utcnow()
+
+    # Ensure the singleton state row exists before taking the transaction-level
+    # advisory lock; creating it here must not commit and release that lock.
+    state = db.get(PipelineState, 1)
+    if state is None:
+        state = PipelineState(id=1, mode="running")
+        db.add(state)
+        db.commit()
+        state = db.get(PipelineState, 1)
+
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(739182640)"))
+        db.refresh(state)
+
+    # Reap expired (and malformed NULL-lease) jobs while holding the same lock
+    # used for claims. This prevents multiple workers from racing the same lease.
+    expired = db.scalars(
+        select(CrawlJob)
+        .where(
+            CrawlJob.status == "running",
+            or_(CrawlJob.lease_expires_at.is_(None), CrawlJob.lease_expires_at < now),
+        )
+        .with_for_update(skip_locked=True)
+    ).all()
     for item in expired:
-        dom=db.get(Domain,item.domain_id) if item.domain_id else None
-        db.add(ErrorLog(job_id=item.id,firm_id=item.firm_id,domain=dom.registrable_domain if dom else None,
-            operation=item.job_type,error_category="worker_lease_expired",error_message="Worker lease expired; job returned to queue.",retry_count=item.attempts))
-        item.status="retryable"; item.worker_id=None; item.lease_expires_at=None; item.next_retry_at=now
+        domain = db.get(Domain, item.domain_id) if item.domain_id else None
+        db.add(
+            ErrorLog(
+                job_id=item.id,
+                firm_id=item.firm_id,
+                domain=domain.registrable_domain if domain else None,
+                operation=item.job_type,
+                error_category="worker_lease_expired",
+                error_message="Worker lease expired; job returned to queue.",
+                retry_count=item.attempts,
+            )
+        )
+        item.status = "retryable"
+        item.worker_id = None
+        item.lease_expires_at = None
+        item.next_retry_at = now
     db.flush()
-    if pipeline_mode(db)!="running": db.commit(); return None
-    if db.get_bind().dialect.name=="postgresql": db.execute(text("SELECT pg_advisory_xact_lock(739182640)"))
-    q=select(CrawlJob).where(CrawlJob.status.in_(["queued","retryable"]),
-        or_(CrawlJob.next_retry_at.is_(None),CrawlJob.next_retry_at<=now)).order_by(CrawlJob.priority.desc(),CrawlJob.created_at.asc())
-    active=db.scalar(select(func.count()).select_from(CrawlJob).where(CrawlJob.status=="running",CrawlJob.job_type=="crawl")) or 0
-    if active>=settings.crawl_global_concurrency: q=q.where(CrawlJob.job_type!="crawl")
-    job=db.scalar(q.with_for_update(skip_locked=True).limit(1))
-    if job is None: db.commit(); return None
-    job.status="running"; job.worker_id=worker_id; job.attempts+=1; job.started_at=job.started_at or now
-    job.lease_expires_at=now+timedelta(seconds=settings.worker_lease_seconds); job.next_retry_at=None
-    db.commit(); db.refresh(job); return job
+
+    if state.mode != "running":
+        db.commit()
+        return None
+
+    query = (
+        select(CrawlJob)
+        .where(
+            CrawlJob.status.in_(["queued", "retryable"]),
+            or_(CrawlJob.next_retry_at.is_(None), CrawlJob.next_retry_at <= now),
+        )
+        .order_by(CrawlJob.priority.desc(), CrawlJob.created_at.asc())
+    )
+
+    active_crawls = (
+        db.scalar(
+            select(func.count())
+            .select_from(CrawlJob)
+            .where(CrawlJob.status == "running", CrawlJob.job_type == "crawl")
+        )
+        or 0
+    )
+    if active_crawls >= settings.crawl_global_concurrency:
+        query = query.where(CrawlJob.job_type != "crawl")
+
+    # Only one worker may crawl a given domain at a time. This prevents two
+    # workers from claiming separate continuation jobs for the same site and
+    # bypassing its request-delay/URL-queue coordination.
+    active_domain_ids = select(CrawlJob.domain_id).where(
+        CrawlJob.status == "running",
+        CrawlJob.job_type == "crawl",
+        CrawlJob.domain_id.is_not(None),
+    )
+    query = query.where(
+        or_(
+            CrawlJob.job_type != "crawl",
+            CrawlJob.domain_id.is_(None),
+            ~CrawlJob.domain_id.in_(active_domain_ids),
+        )
+    )
+
+    job = db.scalar(query.with_for_update(skip_locked=True).limit(1))
+    if job is None:
+        db.commit()
+        return None
+
+    job.status = "running"
+    job.worker_id = worker_id
+    job.attempts += 1
+    job.started_at = job.started_at or now
+    job.lease_expires_at = now + timedelta(seconds=settings.worker_lease_seconds)
+    job.next_retry_at = None
+    db.commit()
+    db.refresh(job)
+    return job
+
 def complete_job(db:Session,job_id:int,worker_id:str)->None:
     job=db.get(CrawlJob,job_id)
     if job and job.worker_id==worker_id:
