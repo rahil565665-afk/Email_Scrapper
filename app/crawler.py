@@ -407,9 +407,9 @@ def crawl_verified_domain(db,domain):
         sitemap_seeded=False
         found_verified_email=False
         while pages<settings.crawl_max_pages:
-            row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc()).limit(1))
+            row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc(),CrawlUrl.id.asc()).limit(1))
             if not row:
-                if not sitemap_seeded and not found_verified_email and pages > 0:
+                if not sitemap_seeded and not found_verified_email and page_requests > 0:
                     sitemap_seeded=True
                     sitemap_started=time.monotonic()
                     sitemap_urls=_sitemap_urls(client,root,base,robots)
@@ -419,7 +419,7 @@ def crawl_verified_domain(db,domain):
                             domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
                         db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
                     db.commit()
-                    row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc()).limit(1))
+                    row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc(),CrawlUrl.id.asc()).limit(1))
                 if not row:
                     break
             url=row.url
@@ -545,7 +545,7 @@ def crawl_verified_domain(db,domain):
                 break
             if (
                 not sitemap_seeded
-                and pages >= settings.crawl_fast_page_limit
+                and page_requests >= settings.crawl_fast_page_limit
                 and pages < settings.crawl_max_pages
             ):
                 sitemap_seeded=True
