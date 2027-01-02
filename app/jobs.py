@@ -92,19 +92,28 @@ def claim_next_job(db: Session, worker_id: str) -> CrawlJob | None:
     if active_crawls >= settings.crawl_global_concurrency:
         query = query.where(CrawlJob.job_type != "crawl")
 
-    # Only one worker may crawl a given domain at a time. This prevents two
-    # workers from claiming separate continuation jobs for the same site and
-    # bypassing its request-delay/URL-queue coordination.
-    active_domain_ids = select(CrawlJob.domain_id).where(
-        CrawlJob.status == "running",
-        CrawlJob.job_type == "crawl",
-        CrawlJob.domain_id.is_not(None),
+    # A website can be attached to more than one firm record. Serialize
+    # by registrable website, not only by Domain row ID, so multiple workers
+    # never bypass the site's shared request-delay and URL-queue coordination.
+    active_registrable_domains = (
+        select(Domain.registrable_domain)
+        .join(CrawlJob, CrawlJob.domain_id == Domain.id)
+        .where(
+            CrawlJob.status == "running",
+            CrawlJob.job_type == "crawl",
+            CrawlJob.domain_id.is_not(None),
+        )
+    )
+    candidate_registrable_domain = (
+        select(Domain.registrable_domain)
+        .where(Domain.id == CrawlJob.domain_id)
+        .scalar_subquery()
     )
     query = query.where(
         or_(
             CrawlJob.job_type != "crawl",
             CrawlJob.domain_id.is_(None),
-            ~CrawlJob.domain_id.in_(active_domain_ids),
+            ~candidate_registrable_domain.in_(active_registrable_domains),
         )
     )
 
