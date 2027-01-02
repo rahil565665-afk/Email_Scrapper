@@ -117,3 +117,95 @@ def test_common_contact_paths_respect_robots_and_same_domain():
     assert "https://firm.example/attorneys" in urls
     assert "https://firm.example/people" not in urls
     assert all(url.startswith("https://firm.example/") for url in urls)
+
+
+
+def test_crawl_marks_existing_urls_blocked_when_site_root_is_disallowed(db_session, monkeypatch):
+    from app import crawler
+    from app.models import CrawlUrl, Domain, Firm
+
+    firm = Firm(
+        name="Robots Law Firm",
+        normalized_name="robots law firm",
+        identity_key="test:robots-root-block",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="robots.example",
+        registrable_domain="robots.example",
+        website_url="https://robots.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    queued = CrawlUrl(
+        domain_id=domain.id,
+        url="https://robots.example/contact",
+        depth=1,
+        status="queued",
+    )
+    db_session.add(queued)
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class BlockRobots:
+        def can_fetch(self, _agent, _url):
+            return False
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda _client, _root: BlockRobots())
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert result["blocked"] is True
+    assert db_session.get(CrawlUrl, queued.id).status == "blocked"
+
+
+def test_candidate_probe_marks_http_429_as_retryable(monkeypatch):
+    from types import SimpleNamespace
+    from app import crawler
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda _client, _root: AllowRobots())
+    monkeypatch.setattr(
+        crawler,
+        "_get_limited",
+        lambda *_args: SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "30"},
+            url="https://firm.example",
+            text="",
+        ),
+    )
+
+    result = crawler.inspect_candidate_website("https://firm.example")
+
+    assert result["pages"] == 0
+    assert result["retryable"] is True
+    assert result["error_category"] == "http_429"
