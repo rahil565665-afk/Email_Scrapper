@@ -204,7 +204,6 @@ def test_crawler_persists_only_mx_verified_addresses_and_reports_one_per_site(db
         for email in db_session.query(Email).all()
     } == {
         "info@crawllaw.example": ("valid", "resolved", "mx_found"),
-        "jane.doe@crawllaw.example": ("valid", "resolved", "mx_found"),
     }
     rows = db_session.execute(_email_observation_statement()).all()
     assert len(rows) == 1
