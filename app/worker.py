@@ -167,9 +167,18 @@ def process_job(db,job):
 
         result = crawl_verified_domain(db, domain)
         # Common Crawl is an optional, potentially slow enrichment source.
-        # Query it only when the normal homepage/contact/sitemap crawl did not
-        # find an MX-verified address.
-        if not result.get("emails"):
+        # Only query it after the ordinary URL queue is exhausted and no
+        # MX-verified address was found; do not delay normal queued pages.
+        pending_normal_url = db.scalar(
+            select(CrawlUrl.id)
+            .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "queued")
+            .limit(1)
+        )
+        if result.get("emails"):
+            result = {**result, "common_crawl_skipped_after_email": True}
+        elif pending_normal_url is not None:
+            result = {**result, "common_crawl_deferred_pending_urls": True}
+        else:
             common_crawl_started = time.monotonic()
             common_crawl_urls = seed_common_crawl_urls(db, domain)
             result = {
@@ -177,8 +186,6 @@ def process_job(db,job):
                 "common_crawl_urls_seeded": common_crawl_urls,
                 "common_crawl_seconds": round(time.monotonic() - common_crawl_started, 3),
             }
-        else:
-            result = {**result, "common_crawl_skipped_after_email": True}
 
         # A crawl run is deliberately bounded to crawl_max_pages. If eligible
         # same-domain URLs remain in the durable URL queue after that batch,
