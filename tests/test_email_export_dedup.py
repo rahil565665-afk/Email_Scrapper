@@ -127,3 +127,47 @@ def test_csv_safe_cell_neutralizes_spreadsheet_formulas():
     assert _csv_safe_cell("@SUM(A1:A2)") == "'@SUM(A1:A2)"
     assert _csv_safe_cell("contact@lawfirm.com") == "contact@lawfirm.com"
     assert _csv_safe_cell(42) == 42
+
+
+
+def test_streaming_csv_uses_independent_session_and_sanitizes_cells(db_session, monkeypatch):
+    import asyncio
+    from app import main
+
+    firm, domain = _firm(db_session, '=HYPERLINK("https://example.com")', "formula-firm")
+    page = _page(db_session, domain, "contact")
+    email = Email(
+        normalized_email="contact@formula-firm.example",
+        syntax_status="valid",
+        dns_status="resolved",
+        mx_status="mx_found",
+    )
+    db_session.add(email)
+    db_session.flush()
+    db_session.add(
+        EmailObservation(
+            email_id=email.id,
+            firm_id=firm.id,
+            domain_id=domain.id,
+            page_id=page.id,
+            source_url=page.url,
+            original_representation=email.normalized_email,
+            extraction_method="mailto",
+            email_category="general_business",
+        )
+    )
+    db_session.commit()
+    monkeypatch.setattr(main, "SessionLocal", lambda: db_session)
+
+    response = main.export_csv()
+
+    async def read_body():
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
+        return b"".join(chunks).decode("utf-8")
+
+    body = asyncio.run(read_body())
+    assert "firm_name,email,website" in body
+    assert "'=HYPERLINK" in body
+    assert "contact@formula-firm.example" in body
