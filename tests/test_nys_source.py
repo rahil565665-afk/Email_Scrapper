@@ -483,3 +483,93 @@ def test_recheck_promotes_content_verified_skipped_candidate(db_session, monkeyp
     assert candidate.review_status == "accepted"
     assert domain.verification_status == "verified"
     assert crawl.status == "queued"
+
+
+
+def test_skipped_website_recheck_pages_through_all_candidates(db_session, monkeypatch):
+    from app.models import DomainCandidate, Firm
+
+    firms = [
+        Firm(
+            name=f"Example Legal Group {number}",
+            normalized_name=f"example legal group {number}",
+            identity_key=f"test:recheck-page-{number}",
+            city="New York",
+            state="NY",
+        )
+        for number in (1, 2, 3)
+    ]
+    db_session.add_all(firms)
+    db_session.flush()
+    for number, firm in enumerate(firms, start=1):
+        db_session.add(
+            DomainCandidate(
+                firm_id=firm.id,
+                candidate_url=f"https://example{number}.com",
+                source="openstreetmap_geofabrik_ny",
+                confidence_score=50,
+                evidence={},
+                review_status="auto_skipped",
+            )
+        )
+    db_session.commit()
+
+    inspected = []
+    monkeypatch.setattr(
+        "app.crawler.inspect_candidate_website",
+        lambda url, max_pages=3: inspected.append(url) or {"pages": 0, "blocked": True},
+    )
+
+    result = nys_source.recheck_skipped_website_candidates(db_session, batch_size=1)
+
+    assert result["checked"] == 3
+    assert result["unreachable"] == 3
+    assert len(inspected) == 3
+
+
+def test_transient_skipped_website_failures_are_retried_then_exhausted(db_session, monkeypatch):
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="Retry Example Legal Group",
+        normalized_name="retry example legal group",
+        identity_key="test:recheck-transient-retry",
+        city="New York",
+        state="NY",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    candidate = DomainCandidate(
+        firm_id=firm.id,
+        candidate_url="https://retryexample.com",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=50,
+        evidence={},
+        review_status="auto_skipped",
+    )
+    db_session.add(candidate)
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "app.crawler.inspect_candidate_website",
+        lambda _url, max_pages=3: {
+            "pages": 0,
+            "error": "temporary network timeout",
+            "error_category": "network_error",
+            "retryable": True,
+        },
+    )
+
+    first = nys_source.recheck_skipped_website_candidates(db_session)
+    assert first["retryable"] == 1
+    assert candidate.evidence["website_recheck"]["completed"] is False
+    assert candidate.evidence["website_recheck"]["attempts"] == 1
+
+    second = nys_source.recheck_skipped_website_candidates(db_session)
+    assert second["retryable"] == 1
+    assert candidate.evidence["website_recheck"]["attempts"] == 2
+
+    third = nys_source.recheck_skipped_website_candidates(db_session)
+    assert third["retryable"] == 0
+    assert candidate.evidence["website_recheck"]["completed"] is True
+    assert candidate.evidence["website_recheck"]["reason"] == "transient_failure_retry_exhausted"
