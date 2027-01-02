@@ -1,6 +1,6 @@
 # AI development handover
 
-**Last reviewed:** 2026-12-31  
+**Last reviewed:** 2027-01-02  
 **Repository:** `rahil565665-afk/Email_Scrapper`  
 **Active feature branch:** `feature/nys-open-data-email-pipeline`
 
@@ -100,7 +100,23 @@ The branch also includes tests for these regression areas. Run the full suite be
 
 - Crawl jobs now queue a separate continuation job when the URL queue still contains eligible same-domain URLs after the page limit; this prevents workers from becoming idle after eight pages while sitemap URLs remain.
 
-## 8. Known gaps and risks to keep visible
+## 8. Crawl-performance work (2027-01-02)
+
+The feature branch now uses a fast-first, one-verified-contact-per-site crawl path:
+
+- The conventional contact/team paths are seeded before sitemap discovery. Sitemaps are deferred until the initial page pass fails to yield an MX-qualified address and are bounded by a per-document timeout, document count, and URL count.
+- Extracted candidates on a page are sorted by contact category/confidence/source method. The crawler stores the first address that passes syntax, resolved DNS, and explicit MX checks, then closes remaining queued URLs for that site. It does not weaken email validation or add SMTP probing.
+- A prior unsuppressed valid/resolved/MX-found observation satisfies the site requirement and prevents repeat HTTP crawling during future refresh jobs.
+- The first page request no longer incurs an artificial sleep; the configured delay is preserved between further requests to the same site. No parallel requests are issued to a single website.
+- Optional Common Crawl seeding is performed only when the ordinary crawl did not find a verified address.
+- Worker and crawler logs include queue wait, total runtime, robots/sitemap/page-fetch/DNS-validation timings. Use these to distinguish backlog from slow target sites or DNS.
+- Multiple worker replicas can process different sites concurrently, while queue logic still serializes a single domain. Increase replicas gradually after measuring host resources.
+
+New settings in `app/config.py` / `.env.example`: `CRAWL_FAST_PAGE_LIMIT=4`, `CRAWL_SITEMAP_TIMEOUT_SECONDS=4`, `CRAWL_SITEMAP_MAX_DOCUMENTS=2`, and `CRAWL_SITEMAP_MAX_URLS=50`. Existing `.env` files can omit them and use these code defaults.
+
+The intended result is one *domain-mail-routing-qualified* contact per website, not proof that the individual mailbox exists. MX checks are not SMTP mailbox verification. Sites with no published email, slow responses, blocked pages, or slow DNS can still take longer; do not remove robots, SSRF, same-site, timeout, or request-delay protections to force them through.
+
+## 9. Known gaps and risks to keep visible
 
 1. **Source coverage is incomplete.** NYS has no website/email fields and OSM does not map every office. A list with no website column also needs a configured discovery source; no source means there is nothing reliable to crawl. Zero emails can be a coverage problem rather than a dashboard/export bug.
 2. **Attorney status filtering is not implemented in the NYS office filter.** The status field is preserved, but current inclusion logic is company-name + New York state. Decide explicitly whether inactive records should remain in the dataset before changing this behavior.
@@ -111,7 +127,7 @@ The branch also includes tests for these regression areas. Run the full suite be
 7. **Existing legacy modules use compressed formatting.** Avoid broad reformatting mixed into functional fixes; do focused cleanups with tests.
 8. **No manual approval is required.** The dashboard shows auto-skipped candidates as read-only diagnostics. The legacy review API route is retained for compatibility, but the automatic pipeline must not create new pending candidates.
 
-## 9. Recommended next actions for the next developer/AI
+## 10. Recommended next actions for the next developer/AI
 
 1. Check branch/working-tree state and fetch the current feature branch. Do not overwrite local uncommitted changes.
 2. Run the full test suite on the exact feature-branch head and record failures/results.
@@ -123,7 +139,7 @@ The branch also includes tests for these regression areas. Run the full suite be
 8. Add PostgreSQL integration tests and decide the inactive-attorney / OSM-email-tag product behavior as explicit issues, not assumptions. Keep `pending` reserved for old rows or explicit legacy/manual operations; new weak matches must use `auto_skipped`.
 9. Keep this handover, the architecture map, operations runbook, and history up to date whenever a material behavior or deployment decision changes.
 
-## 10. Reporting standard
+## 11. Reporting standard
 
 When handing work back to the operator, state separately:
 - code reviewed/changed;
