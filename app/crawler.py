@@ -284,6 +284,22 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
         return result
 
 
+def _refresh_email_validation_if_needed(email) -> bool:
+    """Recheck non-positive DNS/MX results when a later crawl sees the address again."""
+    if email.syntax_status != "valid" or email.mx_status == "mx_found":
+        return False
+
+    status = validate_business_email(email.normalized_email)
+    # A transient timeout must not overwrite a previously recorded DNS result.
+    if status.dns_status == "unknown" or status.mx_status == "unknown":
+        return False
+
+    email.syntax_status = status.syntax_status
+    email.dns_status = status.dns_status
+    email.mx_status = status.mx_status
+    return True
+
+
 def crawl_verified_domain(db,domain):
     if domain.verification_status!="verified": raise CrawlError("Refusing to crawl an unverified domain",False,"", "unverified_domain")
     root=domain.website_url
@@ -387,6 +403,8 @@ def crawl_verified_domain(db,domain):
                     status=validate_business_email(item.normalized_email)
                     email=Email(normalized_email=item.normalized_email,syntax_status=status.syntax_status,
                                 dns_status=status.dns_status,mx_status=status.mx_status); db.add(email); db.flush()
+                else:
+                    _refresh_email_validation_if_needed(email)
                 obs=db.scalar(select(EmailObservation).where(EmailObservation.email_id==email.id,EmailObservation.page_id==page.id))
                 if obs:
                     obs.last_seen=utcnow()
