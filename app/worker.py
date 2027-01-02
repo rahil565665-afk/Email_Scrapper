@@ -165,8 +165,20 @@ def process_job(db,job):
         if not domain:
             raise ValueError("Crawl job references a missing domain")
 
-        seed_common_crawl_urls(db, domain)
         result = crawl_verified_domain(db, domain)
+        # Common Crawl is an optional, potentially slow enrichment source.
+        # Query it only when the normal homepage/contact/sitemap crawl did not
+        # find an MX-verified address.
+        if not result.get("emails"):
+            common_crawl_started = time.monotonic()
+            common_crawl_urls = seed_common_crawl_urls(db, domain)
+            result = {
+                **result,
+                "common_crawl_urls_seeded": common_crawl_urls,
+                "common_crawl_seconds": round(time.monotonic() - common_crawl_started, 3),
+            }
+        else:
+            result = {**result, "common_crawl_skipped_after_email": True}
 
         # A crawl run is deliberately bounded to crawl_max_pages. If eligible
         # same-domain URLs remain in the durable URL queue after that batch,
@@ -201,11 +213,20 @@ def run_once(worker_id=None):
         write_heartbeat(db,worker_id,None,socket.gethostname())
         job=claim_next_job(db,worker_id)
         if not job: return False
+        queue_wait_seconds = max(0.0, (utcnow() - job.created_at).total_seconds()) if job.created_at else 0.0
         write_heartbeat(db,worker_id,job.id,socket.gethostname())
         keeper=LeaseKeeper(job.id,worker_id); keeper.start()
+        job_started=time.monotonic()
         try:
             result=process_job(db,job); complete_job(db,job.id,worker_id)
-            log.info("Completed job %s (%s): %s",job.id,job.job_type,result)
+            log.info(
+                "Completed job %s (%s); queue_wait=%.3fs run_time=%.3fs result=%s",
+                job.id,
+                job.job_type,
+                queue_wait_seconds,
+                time.monotonic()-job_started,
+                result,
+            )
         except Exception as exc:
             log.exception("Job %s failed",job.id)
             fail_job(db,job,worker_id,exc,retryable=getattr(exc,"retryable",True),
