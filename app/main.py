@@ -202,6 +202,7 @@ async def upload_import(file:UploadFile=File(...),source_name:str=Form("user_upl
     if not fmt: raise HTTPException(400,"Upload a .csv, .json, .jsonl or .ndjson file")
     target=IMPORT_DIR/f"{uuid.uuid4().hex}{suffix}"
     size=0
+    import_creation_started = False
     try:
         with target.open("wb") as out:
             while chunk:=await file.read(1024*1024):
@@ -215,6 +216,9 @@ async def upload_import(file:UploadFile=File(...),source_name:str=Form("user_upl
                 header = next(csv.reader(source), [])
             detected_nys_source = is_nys_registration_header(header)
         effective_source_name = NYS_SOURCE_NAME if detected_nys_source else source_name
+        # create_import commits the durable file reference and queue row. After
+        # that point, preserve the file even if a later audit write fails.
+        import_creation_started = True
         row=create_import(db,file.filename or target.name,fmt,effective_source_name,target.as_posix())
         db.add(AuditEvent(
             event_type="import_uploaded",
@@ -236,7 +240,8 @@ async def upload_import(file:UploadFile=File(...),source_name:str=Form("user_upl
             "nys_format_detected": detected_nys_source,
         }
     except Exception:
-        target.unlink(missing_ok=True)
+        if not import_creation_started:
+            target.unlink(missing_ok=True)
         raise
 
 @app.post("/api/sources/new-york",dependencies=[Depends(require_admin)])
@@ -474,6 +479,13 @@ def emails(q:str="",state:str|None=None,limit:int=100,offset:int=0,db:Session=De
              "syntax_status":e.syntax_status,"mx_status":e.mx_status,"source_url":o.source_url,
              "extraction_date":o.first_seen.isoformat(),"confidence":o.confidence_score} for e,o,f,d in rows]
 
+def _csv_safe_cell(value):
+    """Prevent spreadsheet formula execution while preserving ordinary values."""
+    if isinstance(value, str) and value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 @app.get("/api/export.csv",dependencies=[Depends(require_admin)])
 def export_csv(state:str|None=None,db:Session=Depends(get_db)):
     def rows():
@@ -487,7 +499,10 @@ def export_csv(state:str|None=None,db:Session=Depends(get_db)):
     def stream():
         buf=io.StringIO(); writer=csv.writer(buf)
         for row in rows():
-            writer.writerow(row); yield buf.getvalue(); buf.seek(0); buf.truncate(0)
+            writer.writerow([_csv_safe_cell(value) for value in row])
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate(0)
     return StreamingResponse(stream(),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=law_firm_emails.csv"})
 
 @app.post("/api/suppressions",dependencies=[Depends(require_admin)])
