@@ -9,7 +9,7 @@ from sqlalchemy import select, update
 
 from app.ingestion import process_import, enqueue
 from app.jobs import claim_next_job, complete_job, fail_job, renew_lease, write_heartbeat
-from app.models import CrawlJob, CrawlUrl, Domain, DomainCandidate, Firm, utcnow
+from app.models import CrawlJob, CrawlUrl, Domain, DomainCandidate, Email, EmailObservation, Firm, SuppressionEntry, utcnow
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"),format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log=logging.getLogger("email_scrapper.worker")
 class LeaseKeeper(threading.Thread):
@@ -201,8 +201,18 @@ def process_job(db,job):
             .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "queued")
             .limit(1)
         )
+        # A positive email count includes an address found in this run or an
+        # existing unsuppressed MX-qualified observation. The crawler deliberately
+        # stops in either case; never turn stale queued URLs into an endless chain
+        # of zero-page continuation jobs.
+        has_qualified_email = (
+            bool(result.get("emails"))
+            or bool(result.get("stopped_after_verified_email"))
+            or bool(result.get("already_had_verified_email"))
+        )
         if (
             pending_url_id is not None
+            and not has_qualified_email
             and not result.get("blocked")
             and not result.get("page_request_budget_reached")
         ):
@@ -306,12 +316,41 @@ def _queue_skipped_candidate_recheck() -> None:
 
 def refresh_verified_domain_crawls(db) -> dict[str, int]:
     """Requeue completed URLs and refresh verified sites idempotently."""
-    totals = {"domains_checked": 0, "crawl_jobs_queued": 0, "active_jobs_reused": 0}
+    totals = {
+        "domains_checked": 0,
+        "crawl_jobs_queued": 0,
+        "active_jobs_reused": 0,
+        "already_qualified": 0,
+    }
     domains = db.scalars(
         select(Domain).where(Domain.verification_status == "verified").order_by(Domain.id)
     ).all()
+
+    # A refresh exists to recheck sites that still lack a usable public contact.
+    # Do not reopen completed URLs for domains that already have an unsuppressed
+    # syntax/DNS/MX-qualified address; the site contract is one contact per site.
+    qualified_domains = set(
+        db.scalars(
+            select(Domain.registrable_domain)
+            .join(EmailObservation, EmailObservation.domain_id == Domain.id)
+            .join(Email, Email.id == EmailObservation.email_id)
+            .where(
+                Domain.verification_status == "verified",
+                Email.syntax_status == "valid",
+                Email.dns_status == "resolved",
+                Email.mx_status == "mx_found",
+                ~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)),
+            )
+            .distinct()
+        ).all()
+    )
+
     for index, domain in enumerate(domains, start=1):
         totals["domains_checked"] += 1
+        if domain.registrable_domain in qualified_domains:
+            totals["already_qualified"] += 1
+            continue
+
         db.execute(
             update(CrawlUrl)
             .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "completed")
