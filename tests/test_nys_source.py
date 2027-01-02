@@ -628,6 +628,111 @@ def test_skipped_website_recheck_pages_through_all_candidates(db_session, monkey
     assert len(inspected) == 3
 
 
+def test_recheck_revisits_old_identity_rejection_after_rule_upgrade(db_session, monkeypatch):
+    from app.models import CrawlJob, Domain, DomainCandidate, Firm
+
+    firm = Firm(
+        name="THE LAW OFFICES OF MICHAEL J HERBERGER PLLC",
+        normalized_name="the law offices of michael j herberger",
+        identity_key="test:herberger-identity-upgrade",
+        city="BUFFALO",
+        state="NY",
+        address="474 ELMWOOD AVE STE 202",
+        phone="(716) 870-0565",
+        zip_code="14222",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    candidate = DomainCandidate(
+        firm_id=firm.id,
+        candidate_url="https://www.michaeljherbergeresq.com/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=60.13,
+        evidence={
+            "city_match": True,
+            "phone_match": True,
+            "address_score": 20.0,
+            "website_recheck": {
+                "completed": True,
+                "accepted": False,
+                "reason": "website_content_identity_not_confirmed",
+                "header_score": 39.34,
+            },
+        },
+        review_status="auto_skipped",
+    )
+    db_session.add(candidate)
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "app.crawler.inspect_candidate_website",
+        lambda _url, max_pages=3: {
+            "title": "Buffalo NY Eviction Law",
+            "headings": ["Eviction Law"],
+            "text": "Buffalo NY 14222 716-870-0565 474 Elmwood Ave Ste 202",
+            "pages": 2,
+        },
+    )
+
+    result = nys_source.recheck_skipped_website_candidates(db_session)
+
+    domain = db_session.query(Domain).filter_by(firm_id=firm.id).one()
+    crawl = db_session.query(CrawlJob).filter_by(domain_id=domain.id, job_type="crawl").one()
+    assert result["checked"] == 1
+    assert result["accepted"] == 1
+    assert candidate.review_status == "accepted"
+    assert candidate.evidence["website_recheck"]["identity_check_version"] == 2
+    assert crawl.status == "queued"
+
+
+def test_legacy_completed_timeout_without_attempt_count_is_retried(db_session, monkeypatch):
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="Legacy Timeout Law Group",
+        normalized_name="legacy timeout law group",
+        identity_key="test:legacy-timeout-retry",
+        city="New York",
+        state="NY",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    candidate = DomainCandidate(
+        firm_id=firm.id,
+        candidate_url="https://legacytimeoutlaw.com/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=50,
+        evidence={
+            "website_recheck": {
+                "completed": True,
+                "accepted": False,
+                "reason": "website_unreachable_or_not_crawlable",
+                "error": "CrawlError: Could not retrieve robots.txt: timed out",
+            }
+        },
+        review_status="auto_skipped",
+    )
+    db_session.add(candidate)
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "app.crawler.inspect_candidate_website",
+        lambda _url, max_pages=3: {
+            "pages": 0,
+            "error": "temporary network timeout",
+            "error_category": "network_error",
+            "retryable": True,
+        },
+    )
+
+    result = nys_source.recheck_skipped_website_candidates(db_session)
+
+    assert result["checked"] == 1
+    assert result["retryable"] == 1
+    assert candidate.evidence["website_recheck"]["completed"] is False
+    assert candidate.evidence["website_recheck"]["attempts"] == 1
+
+
 def test_later_recheck_can_retry_previously_exhausted_transient_failure(db_session, monkeypatch):
     from app.models import DomainCandidate, Firm
 
