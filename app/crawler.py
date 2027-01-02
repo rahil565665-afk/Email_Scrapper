@@ -99,6 +99,8 @@ def _sitemap_urls(client,root,base,robots):
         and documents_read<settings.crawl_sitemap_max_documents
     ):
         sitemap=pending.pop(0)
+        if documents_read:
+            time.sleep(settings.crawl_request_delay_seconds)
         if sitemap in seen or not _same_site(sitemap,base) or not robots.can_fetch(settings.crawl_user_agent,sitemap):
             continue
         seen.add(sitemap)
@@ -412,6 +414,7 @@ def crawl_verified_domain(db,domain):
             if not row:
                 if not sitemap_seeded and not found_verified_email and page_requests > 0:
                     sitemap_seeded=True
+                    time.sleep(settings.crawl_request_delay_seconds)
                     sitemap_started=time.monotonic()
                     sitemap_urls=_sitemap_urls(client,root,base,robots)
                     sitemap_seconds += time.monotonic()-sitemap_started
@@ -429,21 +432,23 @@ def crawl_verified_domain(db,domain):
             visited.add(url)
             if not _same_site(url,base) or not robots.can_fetch(settings.crawl_user_agent,url):
                 row.status="blocked"; db.commit(); continue
-            # Do not sleep before the first page request; preserve the full
-            # configured politeness delay between subsequent page requests.
-            if page_requests:
-                time.sleep(settings.crawl_request_delay_seconds)
+            # Keep the configured politeness delay between robots/sitemap
+            # requests and page requests, including the first page fetch.
+            time.sleep(settings.crawl_request_delay_seconds)
             page_requests += 1
             fetch_started=time.monotonic()
             try:
                 response=_get_limited(client,url,settings.crawl_max_response_bytes)
                 fetch_seconds += time.monotonic()-fetch_started
             except httpx.TooManyRedirects as exc:
+                fetch_seconds += time.monotonic()-fetch_started
                 row.status="failed"; row.last_error="Too many redirects"; db.commit(); continue
             except httpx.HTTPError as exc:
+                fetch_seconds += time.monotonic()-fetch_started
                 row.status="queued"; row.last_error=str(exc)[:1000]; db.commit()
                 raise CrawlError(str(exc),True,category="network_error") from exc
             except CrawlError as exc:
+                fetch_seconds += time.monotonic()-fetch_started
                 row.last_error = str(exc)[:1000]
                 row.status = "queued" if exc.retryable else "skipped"
                 db.commit()
@@ -550,6 +555,7 @@ def crawl_verified_domain(db,domain):
                 and pages < settings.crawl_max_pages
             ):
                 sitemap_seeded=True
+                time.sleep(settings.crawl_request_delay_seconds)
                 sitemap_started=time.monotonic()
                 sitemap_urls=_sitemap_urls(client,root,base,robots)
                 sitemap_seconds += time.monotonic()-sitemap_started
@@ -574,6 +580,7 @@ def crawl_verified_domain(db,domain):
         has_verified_contact = _has_verified_contact(db, domain.registrable_domain)
         return {
             "pages": pages,
+            "page_requests": page_requests,
             "emails": int(has_verified_contact),
             "duration_seconds": round(time.monotonic()-started_at, 3),
             "robots_seconds": round(robots_seconds, 3),
