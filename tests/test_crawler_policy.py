@@ -294,3 +294,95 @@ def test_single_page_blocks_and_oversize_do_not_abort_remaining_site_crawl(db_se
     assert db_session.get(CrawlUrl, rows[0].id).status == "blocked"
     assert db_session.get(CrawlUrl, rows[1].id).status == "skipped"
     assert db_session.get(CrawlUrl, rows[2].id).status == "completed"
+
+
+def test_contact_and_about_pages_rank_ahead_of_attorney_bios():
+    from app.crawler import _crawl_link_priority
+
+    contact = _crawl_link_priority("https://firm.example/contact", "Contact")
+    about = _crawl_link_priority("https://firm.example/about-us", "About our firm")
+    directory = _crawl_link_priority("https://firm.example/attorneys", "Attorneys")
+    bio = _crawl_link_priority("https://firm.example/attorneys/jane-doe", "Jane Doe")
+
+    assert contact > about > directory > bio
+    assert _crawl_link_priority("https://firm.example/news/latest", "News") == 0
+
+
+def test_one_page_network_failure_does_not_block_other_contact_pages(db_session, monkeypatch):
+    from types import SimpleNamespace
+    from app import crawler
+    from app.models import CrawlUrl, Domain, Firm
+
+    firm = Firm(
+        name="Network Recovery Law Firm",
+        normalized_name="network recovery law firm",
+        identity_key="test:network-recovery-crawl",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="networkrecovery.example",
+        registrable_domain="networkrecovery.example",
+        website_url="https://networkrecovery.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    flaky = CrawlUrl(
+        domain_id=domain.id,
+        url="https://networkrecovery.example/flaky",
+        depth=1,
+        priority=180,
+        status="queued",
+    )
+    contact = CrawlUrl(
+        domain_id=domain.id,
+        url="https://networkrecovery.example/contact",
+        depth=1,
+        priority=170,
+        status="queued",
+    )
+    db_session.add_all([flaky, contact])
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    def fake_get(_client, url, _limit):
+        if url.endswith("/flaky"):
+            raise crawler.httpx.ConnectError("simulated timeout")
+        html = "<html><body>Firm contact page</body></html>"
+        return SimpleNamespace(
+            status_code=200,
+            url=url,
+            headers={"content-type": "text/html"},
+            content=html.encode(),
+            text=html,
+        )
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda _client, _root: AllowRobots())
+    monkeypatch.setattr(crawler, "_common_contact_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler, "_sitemap_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler, "_get_limited", fake_get)
+    monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(crawler, "extract_emails", lambda *_args: [])
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert result["pages"] == 2
+    assert db_session.get(CrawlUrl, flaky.id).status == "failed"
+    assert db_session.get(CrawlUrl, contact.id).status == "completed"
