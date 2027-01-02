@@ -192,6 +192,8 @@ def test_dashboard_email_count_excludes_suppressed_addresses(db_session):
     from app import main
     from app.models import SuppressionEntry
 
+    firm, domain = _firm(db_session, "Smith Law", "smith-law")
+    page = _page(db_session, domain, "contact")
     first = Email(
         normalized_email="keep@smith-law.example",
         syntax_status="valid",
@@ -206,6 +208,21 @@ def test_dashboard_email_count_excludes_suppressed_addresses(db_session):
     )
     db_session.add_all([first, suppressed])
     db_session.flush()
+    db_session.add_all(
+        [
+            EmailObservation(
+                email_id=email.id,
+                firm_id=firm.id,
+                domain_id=domain.id,
+                page_id=page.id,
+                source_url=page.url,
+                original_representation=email.normalized_email,
+                extraction_method="mailto",
+                email_category="general_business",
+            )
+            for email in (first, suppressed)
+        ]
+    )
     db_session.add(SuppressionEntry(normalized_email=suppressed.normalized_email))
     db_session.commit()
 
