@@ -412,6 +412,107 @@ def test_candidate_site_identity_requires_content_and_location():
     assert nys_source._candidate_site_identity(firm, candidate, unrelated)["accepted"] is False
 
 
+def test_candidate_site_identity_accepts_matching_domain_and_page_location():
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="THE LAW OFFICES OF MICHAEL J HERBERGER PLLC",
+        normalized_name="the law offices of michael j herberger",
+        identity_key="test:herberger-site",
+        city="BUFFALO",
+        state="NY",
+        address="474 ELMWOOD AVE STE 202",
+        phone="(716) 870-0565",
+        zip_code="14222",
+    )
+    candidate = DomainCandidate(
+        firm_id=1,
+        candidate_url="https://www.michaeljherbergeresq.com/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=60.13,
+        evidence={"city_match": True, "phone_match": True, "address_score": 20.0},
+        review_status="auto_skipped",
+    )
+    site = {
+        "title": "Buffalo NY Eviction Law",
+        "headings": ["Eviction Law"],
+        "text": "Buffalo NY 14222 716-870-0565 474 Elmwood Ave Ste 202",
+        "pages": 2,
+    }
+
+    result = nys_source._candidate_site_identity(firm, candidate, site)
+
+    assert result["accepted"] is True
+    assert result["domain_name_match"] is True
+
+
+def test_candidate_site_identity_accepts_exact_brand_with_osm_location_evidence():
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="BRUCE D. KATZ & ASSOCIATES",
+        normalized_name="bruce d katz and associates",
+        identity_key="test:bruce-katz-site",
+        city="NEW YORK",
+        state="NY",
+        address="225 BROADWAY FL 37",
+        phone="(212) 233-3434",
+    )
+    candidate = DomainCandidate(
+        firm_id=1,
+        candidate_url="https://brucedkatzlaw.com/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=58.47,
+        evidence={"city_match": True, "phone_match": True, "address_score": 17.56},
+        review_status="auto_skipped",
+    )
+    site = {
+        "title": "Bruce D. Katz and Associates",
+        "headings": ["Bruce D. Katz and Associates"],
+        "text": "Bruce D. Katz and Associates provides legal services.",
+        "pages": 1,
+    }
+
+    result = nys_source._candidate_site_identity(firm, candidate, site)
+
+    assert result["accepted"] is True
+    assert result["body_phrase_match"] is True
+
+
+def test_candidate_site_identity_does_not_assign_fromen_site_to_mismatched_city():
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="JOHN J. FROMEN, ATTORNEYS AT LAW PC",
+        normalized_name="john j fromen attorneys at law",
+        identity_key="test:fromen-snyder-site",
+        city="SNYDER",
+        state="NY",
+        address="4367 HARLEM RD",
+        phone="(716) 855-1222",
+        zip_code="14226",
+    )
+    candidate = DomainCandidate(
+        firm_id=1,
+        candidate_url="https://fromenlaw.com/",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=50.77,
+        evidence={"city_match": False, "phone_match": True, "address_score": 20.0},
+        review_status="auto_skipped",
+    )
+    site = {
+        "title": "Buffalo, New York Personal Injury Lawyers",
+        "headings": ["Personal Injury Lawyers"],
+        "text": "Buffalo NY 14226 716-855-1222 4367 Harlem Rd",
+        "pages": 3,
+    }
+
+    result = nys_source._candidate_site_identity(firm, candidate, site)
+
+    assert result["accepted"] is False
+    assert result["city_match_on_page"] is False
+
+
 def test_candidate_site_identity_requires_page_location_for_duplicate_firm_names():
     from app.models import DomainCandidate, Firm
 
@@ -525,6 +626,55 @@ def test_skipped_website_recheck_pages_through_all_candidates(db_session, monkey
     assert result["checked"] == 3
     assert result["unreachable"] == 3
     assert len(inspected) == 3
+
+
+def test_later_recheck_can_retry_previously_exhausted_transient_failure(db_session, monkeypatch):
+    from app.models import DomainCandidate, Firm
+
+    firm = Firm(
+        name="Retry Example Legal Group",
+        normalized_name="retry example legal group",
+        identity_key="test:recheck-previously-exhausted",
+        city="New York",
+        state="NY",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    candidate = DomainCandidate(
+        firm_id=firm.id,
+        candidate_url="https://retryexample.com",
+        source="openstreetmap_geofabrik_ny",
+        confidence_score=50,
+        evidence={
+            "website_recheck": {
+                "completed": True,
+                "accepted": False,
+                "reason": "transient_failure_retry_exhausted",
+                "attempts": 3,
+                "error": "temporary network timeout",
+            }
+        },
+        review_status="auto_skipped",
+    )
+    db_session.add(candidate)
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "app.crawler.inspect_candidate_website",
+        lambda _url, max_pages=3: {
+            "pages": 0,
+            "error": "temporary network timeout",
+            "error_category": "network_error",
+            "retryable": True,
+        },
+    )
+
+    result = nys_source.recheck_skipped_website_candidates(db_session)
+
+    assert result["checked"] == 1
+    assert result["retryable"] == 1
+    assert candidate.evidence["website_recheck"]["completed"] is False
+    assert candidate.evidence["website_recheck"]["attempts"] == 4
 
 
 def test_transient_skipped_website_failures_are_retried_then_exhausted(db_session, monkeypatch):
