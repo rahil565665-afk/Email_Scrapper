@@ -177,7 +177,7 @@ def test_worker_schedules_delayed_recheck_after_transient_failures(db_session, m
 
 
 def test_verified_domain_refresh_requeues_completed_child_job_after_partial_sweep(db_session):
-    from app.models import CrawlJob, CrawlUrl, Domain, Firm, utcnow
+    from app.models import CrawlJob, CrawlUrl, Domain, utcnow
 
     firm = _firm(db_session)
     domain = Domain(
