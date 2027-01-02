@@ -1,4 +1,5 @@
 import logging, os, socket, threading, time, uuid
+from datetime import timedelta
 from app.config import settings
 from app.commoncrawl import seed_common_crawl_urls
 from app.crawler import crawl_verified_domain
@@ -142,7 +143,21 @@ def process_job(db,job):
     if job.job_type == "recheck_skipped_domains":
         from app.nys_source import recheck_skipped_website_candidates
 
-        return recheck_skipped_website_candidates(db)
+        result = recheck_skipped_website_candidates(db)
+        if result.get("retryable", 0):
+            retry_key = f"recheck-skipped-osm-candidates:retry:{job.id}"
+            enqueue(db, retry_key, "recheck_skipped_domains", priority=60)
+            retry_job = db.scalar(
+                select(CrawlJob).where(CrawlJob.dedupe_key == retry_key)
+            )
+            if retry_job is not None and retry_job.status == "queued":
+                retry_job.next_retry_at = utcnow() + timedelta(minutes=15)
+            db.commit()
+            log.info(
+                "Scheduled a follow-up website-candidate inspection after transient failures: %s",
+                result["retryable"],
+            )
+        return result
     if job.job_type == "refresh_verified_crawls":
         return refresh_verified_domain_crawls(db)
     if job.job_type == "crawl":
