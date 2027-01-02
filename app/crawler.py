@@ -328,12 +328,13 @@ def _email_candidate_priority(item):
     )
 
 
-def _has_verified_contact(db, domain_id: int) -> bool:
+def _has_verified_contact(db, registrable_domain: str) -> bool:
     return db.scalar(
         select(EmailObservation.id)
         .join(Email, Email.id == EmailObservation.email_id)
+        .join(Domain, Domain.id == EmailObservation.domain_id)
         .where(
-            EmailObservation.domain_id == domain_id,
+            Domain.registrable_domain == registrable_domain,
             Email.syntax_status == "valid",
             Email.dns_status == "resolved",
             Email.mx_status == "mx_found",
@@ -348,7 +349,7 @@ def crawl_verified_domain(db,domain):
     if domain.verification_status!="verified": raise CrawlError("Refusing to crawl an unverified domain",False,"", "unverified_domain")
     # A verified public result already exists for this website. The site-level
     # contract is one contact per website, so a refresh must not recrawl it.
-    if _has_verified_contact(db, domain.id):
+    if _has_verified_contact(db, domain.registrable_domain):
         return {
             "pages": 0,
             "emails": 1,
@@ -570,7 +571,7 @@ def crawl_verified_domain(db,domain):
                 db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
             db.commit()
         domain.last_crawled_at=utcnow(); db.commit()
-        has_verified_contact = _has_verified_contact(db, domain.id)
+        has_verified_contact = _has_verified_contact(db, domain.registrable_domain)
         return {
             "pages": pages,
             "emails": int(has_verified_contact),
