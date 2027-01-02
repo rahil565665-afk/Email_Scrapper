@@ -418,9 +418,28 @@ def crawl_verified_domain(db,domain):
     # A verified public result already exists for this website. The site-level
     # contract is one contact per website, so a refresh must not recrawl it.
     if _has_verified_contact(db, domain.registrable_domain):
+        # Previous continuation-loop releases may have left URL rows queued.
+        # This site already satisfies the one-contact contract, so close those
+        # stale rows before returning; otherwise the worker can keep scheduling
+        # zero-page continuation jobs from the leftover queue.
+        pending_rows = db.scalars(
+            select(CrawlUrl).where(
+                CrawlUrl.domain_id == domain.id,
+                CrawlUrl.status == "queued",
+            )
+        ).all()
+        for pending_row in pending_rows:
+            pending_row.status = "skipped"
+            pending_row.last_error = (
+                "An unsuppressed syntax/DNS/MX-qualified contact already exists for this website"
+            )
+        domain.last_crawled_at = utcnow()
+        db.commit()
         return {
             "pages": 0,
+            "page_requests": 0,
             "emails": 1,
+            "queued_urls_closed": len(pending_rows),
             "duration_seconds": round(time.monotonic()-started_at, 3),
             "robots_seconds": 0.0,
             "sitemap_seconds": 0.0,
