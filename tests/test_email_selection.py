@@ -282,11 +282,12 @@ def test_crawler_stops_after_first_mx_verified_contact_without_sitemap_or_extra_
         ),
     )
     monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(crawler.settings, "crawl_fast_page_limit", 1)
-    monkeypatch.setattr(
-        crawler,
-        "extract_emails",
-        lambda *_args: [
+    monkeypatch.setattr(crawler.settings, "crawl_fast_page_limit", 4)
+
+    def candidates_for_page(_document, page_url, *_args):
+        if not page_url.endswith("/contact"):
+            return []
+        return [
             ExtractedEmail(
                 "jane.doe@fastcontactlaw.example",
                 "jane.doe@fastcontactlaw.example",
@@ -303,8 +304,9 @@ def test_crawler_stops_after_first_mx_verified_contact_without_sitemap_or_extra_
                 1.0,
                 "general_business",
             ),
-        ],
-    )
+        ]
+
+    monkeypatch.setattr(crawler, "extract_emails", candidates_for_page)
     validations = []
 
     def validate(address):
@@ -315,10 +317,13 @@ def test_crawler_stops_after_first_mx_verified_contact_without_sitemap_or_extra_
 
     result = crawler.crawl_verified_domain(db_session, domain)
 
-    assert result["pages"] == 1
+    assert result["pages"] == 2
     assert result["emails"] == 1
     assert result["stopped_after_verified_email"] is True
-    assert fetched == ["https://fastcontactlaw.example/contact"]
+    assert fetched == [
+        "https://fastcontactlaw.example/",
+        "https://fastcontactlaw.example/contact",
+    ]
     assert sitemap_calls == []
     assert validations == ["info@fastcontactlaw.example"]
     assert db_session.query(Email).count() == 1
@@ -523,9 +528,100 @@ def test_crawler_skips_already_queued_static_assets_without_fetching_them(db_ses
 
     result = crawler.crawl_verified_domain(db_session, domain)
 
-    assert fetched == ["https://staticassetlaw.example/contact"]
-    assert result["page_requests"] == 1
-    assert result["pages"] == 1
+    assert fetched == [
+        "https://staticassetlaw.example/",
+        "https://staticassetlaw.example/contact",
+    ]
+    assert result["page_requests"] == 2
+    assert result["pages"] == 2
     db_session.refresh(media)
     assert media.status == "skipped"
     assert media.last_error == "Non-page static asset URL excluded from crawling"
+
+
+def test_site_page_request_budget_stops_low_signal_crawl_and_skips_pending_urls(
+    db_session, monkeypatch
+):
+    from app import crawler
+    from app.models import CrawlUrl, Domain, Firm
+
+    firm = Firm(
+        name="Budget Contact Law",
+        normalized_name="budget contact law",
+        identity_key="test:budget-contact-law",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="budgetcontact.example",
+        registrable_domain="budgetcontact.example",
+        website_url="https://budgetcontact.example/",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    pending = CrawlUrl(
+        domain_id=domain.id,
+        url="https://budgetcontact.example/news/post",
+        depth=1,
+        priority=10,
+        status="queued",
+    )
+    db_session.add(pending)
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda *_args: AllowRobots())
+    monkeypatch.setattr(crawler, "_common_contact_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler, "_sitemap_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(crawler.settings, "crawl_fast_page_limit", 99)
+    monkeypatch.setattr(crawler.settings, "crawl_max_page_requests_per_site", 1)
+    fetched = []
+
+    def get_page(_client, url, _limit):
+        fetched.append(url)
+        return SimpleNamespace(
+            status_code=200,
+            url=url,
+            headers={"content-type": "text/html"},
+            content=b"<html><body>No public contact address</body></html>",
+            text="<html><body>No public contact address</body></html>",
+        )
+
+    monkeypatch.setattr(crawler, "_get_limited", get_page)
+    monkeypatch.setattr(crawler, "extract_emails", lambda *_args: [])
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert fetched == ["https://budgetcontact.example/"]
+    assert result["page_requests"] == 1
+    assert result["page_request_budget_reached"] is True
+    db_session.refresh(pending)
+    assert pending.status == "skipped"
+    assert pending.last_error == "Per-website page-request budget exhausted"
+
+
+def test_sitemap_filter_keeps_only_contact_and_firm_profile_pages():
+    from app.crawler import _is_high_signal_sitemap_url
+
+    assert _is_high_signal_sitemap_url("https://example.com/contact-us/")
+    assert _is_high_signal_sitemap_url("https://example.com/our-attorneys/jane-doe/")
+    assert not _is_high_signal_sitemap_url("https://example.com/blog/new-york-law-update/")
+    assert not _is_high_signal_sitemap_url("https://example.com/criminal-defense-lawyer/")

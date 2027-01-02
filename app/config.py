@@ -34,9 +34,11 @@ class Settings(BaseSettings):
     # Try the homepage/contact paths first; only consult the sitemap when
     # those fast, high-signal pages have not produced an MX-verified address.
     crawl_fast_page_limit: int = 4
+    crawl_max_page_requests_per_site: int = 8
     crawl_sitemap_timeout_seconds: float = 4.0
     crawl_sitemap_max_documents: int = 2
     crawl_sitemap_max_urls: int = 50
+    crawl_sitemap_max_contact_urls: int = 8
     crawl_max_response_bytes: int = 3_145_728
     crawl_pdf_max_pages: int = 25
     crawl_max_redirects: int = 5

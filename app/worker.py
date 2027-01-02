@@ -174,7 +174,11 @@ def process_job(db,job):
             .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "queued")
             .limit(1)
         )
-        if result.get("emails"):
+        if result.get("page_request_budget_reached"):
+            result = {**result, "common_crawl_skipped_after_page_budget": True}
+        elif result.get("blocked"):
+            result = {**result, "common_crawl_skipped_after_block": True}
+        elif result.get("emails"):
             result = {**result, "common_crawl_skipped_after_email": True}
         elif pending_normal_url is not None:
             result = {**result, "common_crawl_deferred_pending_urls": True}
@@ -197,7 +201,11 @@ def process_job(db,job):
             .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "queued")
             .limit(1)
         )
-        if pending_url_id is not None and not result.get("blocked"):
+        if (
+            pending_url_id is not None
+            and not result.get("blocked")
+            and not result.get("page_request_budget_reached")
+        ):
             continuation_key = f"crawl:{domain.id}:continuation:{job.id}"
             enqueue(
                 db,

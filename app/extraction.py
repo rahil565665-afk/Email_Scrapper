@@ -83,9 +83,13 @@ def _decode_cloudflare_email(value: str) -> str | None:
         return None
 
 
-def extract_emails(document: str, page_url: str = "") -> list[ExtractedEmail]:
-    """Extract published contacts without scanning arbitrary JavaScript/raw markup."""
-    soup = BeautifulSoup(document, "lxml")
+def extract_emails(
+    document: str,
+    page_url: str = "",
+    parsed_soup: BeautifulSoup | None = None,
+) -> list[ExtractedEmail]:
+    """Extract published contacts, reusing the crawler's parsed HTML when available."""
+    soup = parsed_soup if parsed_soup is not None else BeautifulSoup(document, "lxml")
     found: dict[str, ExtractedEmail] = {}
 
     def add(raw: str, method: str, context: str, confidence: float) -> None:

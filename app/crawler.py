@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from urllib.parse import urljoin, urlparse, urldefrag
 import httpx
 from bs4 import BeautifulSoup
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from app.config import settings
@@ -95,6 +95,23 @@ def _get_limited(client,url,limit):
         return SimpleNamespace(status_code=response.status_code,url=response.url,headers=response.headers,
                                content=content,text=content.decode(encoding,errors="replace"),encoding=encoding)
 
+SITEMAP_CONTACT_SEGMENTS = {
+    "contact", "contact-us", "contactus", "about", "about-us", "about-the-firm",
+    "team", "our-team", "attorney", "attorneys", "our-attorneys", "people",
+    "staff", "office", "offices", "location", "locations", "firm", "our-firm",
+}
+
+
+def _is_high_signal_sitemap_url(url: str) -> bool:
+    """Keep sitemap fallback focused on likely contact and firm-profile pages."""
+    segments = {part.casefold() for part in urlparse(url).path.split("/") if part}
+    return any(
+        segment in SITEMAP_CONTACT_SEGMENTS
+        or segment.startswith(("contact-", "our-attorney-"))
+        for segment in segments
+    )
+
+
 def _sitemap_urls(client,root,base,robots):
     # Sitemaps are a fallback, not a prerequisite for checking the homepage and
     # common contact pages. Keep this optional discovery bounded in time and size.
@@ -102,10 +119,14 @@ def _sitemap_urls(client,root,base,robots):
     found=[]
     seen=set()
     documents_read=0
+    contact_url_limit = max(
+        0,
+        min(settings.crawl_sitemap_max_urls, settings.crawl_sitemap_max_contact_urls),
+    )
     while (
         pending
-        and len(found)<settings.crawl_sitemap_max_urls
-        and documents_read<settings.crawl_sitemap_max_documents
+        and len(found) < contact_url_limit
+        and documents_read < settings.crawl_sitemap_max_documents
     ):
         sitemap=pending.pop(0)
         if documents_read:
@@ -144,9 +165,9 @@ def _sitemap_urls(client,root,base,robots):
             if not candidate or not _same_site(candidate,base): continue
             if xml.tag.rsplit("}",1)[-1]=="sitemapindex":
                 if candidate not in seen and len(pending)<10: pending.append(candidate)
-            elif robots.can_fetch(settings.crawl_user_agent,candidate):
+            elif _is_high_signal_sitemap_url(candidate) and robots.can_fetch(settings.crawl_user_agent,candidate):
                 found.append(candidate)
-                if len(found)>=settings.crawl_sitemap_max_urls: break
+                if len(found) >= contact_url_limit: break
     return list(dict.fromkeys(found))
 
 
@@ -155,10 +176,8 @@ def _common_contact_urls(root, base, robots):
     paths = (
         "/contact",
         "/contact-us",
-        "/about/contact",
-        "/team",
-        "/attorneys",
-        "/people",
+        "/about-us",
+        "/our-attorneys",
     )
     urls = []
     for path in paths:
@@ -374,6 +393,40 @@ def crawl_verified_domain(db,domain):
         }
     root=domain.website_url
     base=domain.registrable_domain
+    max_page_requests = max(1, settings.crawl_max_page_requests_per_site)
+    prior_site_page_requests = int(
+        db.scalar(
+            select(func.count(func.distinct(CrawlUrl.url)))
+            .select_from(CrawlUrl)
+            .join(Domain, Domain.id == CrawlUrl.domain_id)
+            .where(
+                Domain.registrable_domain == domain.registrable_domain,
+                CrawlUrl.last_http_status.is_not(None),
+            )
+        )
+        or 0
+    )
+    if prior_site_page_requests >= max_page_requests:
+        pending_rows = db.scalars(
+            select(CrawlUrl).where(
+                CrawlUrl.domain_id == domain.id,
+                CrawlUrl.status == "queued",
+            )
+        ).all()
+        for pending_row in pending_rows:
+            pending_row.status = "skipped"
+            pending_row.last_error = "Per-website page-request budget exhausted"
+        domain.last_crawled_at = utcnow()
+        db.commit()
+        return {
+            "pages": 0,
+            "page_requests": 0,
+            "emails": 0,
+            "duration_seconds": round(time.monotonic() - started_at, 3),
+            "page_request_budget_reached": True,
+            "site_page_requests_before": prior_site_page_requests,
+            "site_page_request_budget": max_page_requests,
+        }
     headers={"User-Agent":settings.crawl_user_agent,"Accept":"text/html,application/xhtml+xml"}
     timeout=httpx.Timeout(settings.crawl_timeout_seconds)
     robots_seconds = sitemap_seconds = fetch_seconds = validation_seconds = 0.0
@@ -401,13 +454,16 @@ def crawl_verified_domain(db,domain):
                 "blocked": True,
                 "blocked_urls": len(queued_rows),
             }
-        existing=db.scalars(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc())).all()
-        if not existing:
-            db.add(CrawlUrl(domain_id=domain.id,url=start,depth=0,priority=100,status="queued")); db.commit()
+        start_row = db.scalar(
+            select(CrawlUrl).where(CrawlUrl.domain_id == domain.id, CrawlUrl.url == start)
+        )
+        if start_row is None:
+            db.add(CrawlUrl(domain_id=domain.id, url=start, depth=0, priority=120, status="queued"))
+            db.commit()
         # Check high-signal contact paths first. Sitemaps can be slow or contain
         # hundreds of URLs, so they are added only after the quick first-page pass
         # has not produced a fully validated address.
-        seed_urls = [(url, 110) for url in _common_contact_urls(root, base, robots)]
+        seed_urls = [(url, 100) for url in _common_contact_urls(root, base, robots)]
         for seed_url, priority in seed_urls:
             stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
                 domain_id=domain.id,url=seed_url,depth=1,priority=priority,status="queued")
@@ -418,7 +474,10 @@ def crawl_verified_domain(db,domain):
         visited=set()
         sitemap_seeded=False
         found_verified_email=False
-        while pages<settings.crawl_max_pages:
+        while (
+            pages < settings.crawl_max_pages
+            and prior_site_page_requests + page_requests < max_page_requests
+        ):
             row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc(),CrawlUrl.id.asc()).limit(1))
             if not row:
                 if not sitemap_seeded and not found_verified_email and page_requests > 0:
@@ -501,14 +560,17 @@ def crawl_verified_domain(db,domain):
                 page_soup = None
             else:
                 page_document = response.text
-                page_soup = BeautifulSoup(response.text,"html.parser")
+                page_soup = BeautifulSoup(response.text, "lxml")
             page=db.scalar(select(CrawledPage).where(CrawledPage.domain_id==domain.id,CrawledPage.url==final_url))
             if not page:
                 page=CrawledPage(domain_id=domain.id,url=final_url,http_status=response.status_code,content_type=ctype)
                 db.add(page); db.flush()
             else:
                 page.http_status=response.status_code; page.content_type=ctype; page.crawl_timestamp=utcnow()
-            candidates=sorted(extract_emails(page_document,final_url),key=_email_candidate_priority)
+            candidates=sorted(
+                extract_emails(page_document, final_url, page_soup),
+                key=_email_candidate_priority,
+            )
             for item in candidates:
                 # Never create a result from an address that has not passed
                 # syntax validation and a positive, explicit MX lookup.
@@ -580,23 +642,51 @@ def crawl_verified_domain(db,domain):
                         domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
                     db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
             next_urls=[]
-            if page_soup is not None and row.depth<settings.crawl_max_depth:
-                for a in page_soup.select("a[href]"):
-                    target=_clean_url(urljoin(final_url,a.get("href","")))
-                    if target and _same_site(target,base):
-                        link_text=(a.get_text(" ",strip=True)+" "+a.get("href","")).lower()
-                        priority=110 if any(k in link_text for k in ("contact","about","attorney","lawyer","team","location","office","staff","people")) else 10
-                        next_urls.append((target,priority))
+            if page_soup is not None and row.depth < settings.crawl_max_depth:
+                high_signal_terms = (
+                    "contact", "about", "attorney", "lawyer", "team", "staff",
+                    "people", "office", "location", "our-firm", "firm",
+                )
+                for anchor in page_soup.select("a[href]"):
+                    target = _clean_url(urljoin(final_url, anchor.get("href", "")))
+                    if not target or not _same_site(target, base):
+                        continue
+                    link_text = (
+                        anchor.get_text(" ", strip=True) + " " + anchor.get("href", "")
+                    ).casefold()
+                    if not any(term in link_text for term in high_signal_terms):
+                        continue
+                    next_urls.append((target, 150))
+                    if len(next_urls) >= 30:
+                        break
             for target,priority in next_urls:
                 stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
                     domain_id=domain.id,url=target,depth=row.depth+1,priority=priority,status="queued")
                 db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
             db.commit()
+        page_request_budget_reached = (
+            not found_verified_email
+            and prior_site_page_requests + page_requests >= max_page_requests
+        )
+        if page_request_budget_reached:
+            pending_rows = db.scalars(
+                select(CrawlUrl).where(
+                    CrawlUrl.domain_id == domain.id,
+                    CrawlUrl.status == "queued",
+                )
+            ).all()
+            for pending_row in pending_rows:
+                pending_row.status = "skipped"
+                pending_row.last_error = "Per-website page-request budget exhausted"
         domain.last_crawled_at=utcnow(); db.commit()
         has_verified_contact = _has_verified_contact(db, domain.registrable_domain)
         return {
             "pages": pages,
             "page_requests": page_requests,
+            "site_page_requests_before": prior_site_page_requests,
+            "site_page_requests_total": prior_site_page_requests + page_requests,
+            "site_page_request_budget": max_page_requests,
+            "page_request_budget_reached": page_request_budget_reached,
             "emails": int(has_verified_contact),
             "duration_seconds": round(time.monotonic()-started_at, 3),
             "robots_seconds": round(robots_seconds, 3),
