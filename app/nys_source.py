@@ -37,6 +37,7 @@ log = logging.getLogger("email_scrapper.nys_source")
 PAGE_SIZE = 50_000
 MAX_NYS_ROWS = 1_000_000
 MAX_OSM_BYTES = 2 * 1024 * 1024 * 1024
+MAX_SKIPPED_WEBSITE_RECHECK_ATTEMPTS = 5
 
 def _is_eligible_firm_website(url: str | None) -> bool:
     """Use the shared policy for public firm websites, not profiles/directories."""
@@ -907,7 +908,16 @@ def recheck_skipped_website_candidates(
             evidence = dict(candidate.evidence or {})
             prior_check = dict(evidence.get("website_recheck") or {})
             if prior_check.get("completed"):
-                continue
+                # A later explicit recheck job may retry a transient failure once
+                # more, but never beyond the finite site-inspection attempt cap.
+                attempts_so_far = int(prior_check.get("attempts") or 0)
+                retry_exhausted_transient = (
+                    prior_check.get("reason") == "transient_failure_retry_exhausted"
+                    and attempts_so_far < MAX_SKIPPED_WEBSITE_RECHECK_ATTEMPTS
+                )
+                if not retry_exhausted_transient:
+                    continue
+                prior_check["completed"] = False
 
             firm = db.get(Firm, candidate.firm_id)
             url = normalize_url(candidate.candidate_url)
@@ -936,7 +946,10 @@ def recheck_skipped_website_candidates(
             totals["checked"] += 1
             if not site.get("pages"):
                 attempts = int(prior_check.get("attempts") or 0) + 1
-                retryable = bool(site.get("retryable")) and attempts < 3
+                retryable = (
+                    bool(site.get("retryable"))
+                    and attempts < MAX_SKIPPED_WEBSITE_RECHECK_ATTEMPTS
+                )
                 evidence["website_recheck"] = {
                     "completed": not retryable,
                     "accepted": False,
@@ -950,6 +963,10 @@ def recheck_skipped_website_candidates(
                     "attempts": attempts,
                     "error": site.get("error"),
                     "error_category": site.get("error_category"),
+                    "failure_reason": site.get("failure_reason"),
+                    "last_http_status": site.get("last_http_status"),
+                    "last_content_type": site.get("last_content_type"),
+                    "last_final_url": site.get("last_final_url"),
                     "blocked": bool(site.get("blocked")),
                 }
                 candidate.evidence = evidence
