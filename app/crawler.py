@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from app.config import settings
-from app.models import CrawlUrl, CrawledPage, Email, EmailObservation, SuppressionEntry, utcnow
+from app.models import CrawlUrl, CrawledPage, Domain, Email, EmailObservation, SuppressionEntry, utcnow
 from app.extraction import extract_emails
 from app.validation import validate_business_email
 from app.normalize import registrable_domain
