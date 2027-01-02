@@ -107,3 +107,53 @@ def test_running_job_with_missing_lease_is_recovered(db_session):
     assert claimed.id == job.id
     assert claimed.worker_id == "healthy-worker"
     assert claimed.attempts == 2
+
+
+def test_two_firm_records_for_same_website_share_crawl_lock(db_session):
+    from app.models import Domain, Firm
+
+    domains = []
+    for suffix, firm_name in (
+        ("same-site-a", "Same Website Firm A"),
+        ("same-site-b", "Same Website Firm B"),
+    ):
+        firm = Firm(
+            name=firm_name,
+            normalized_name=firm_name.casefold(),
+            identity_key=f"test:{suffix}",
+        )
+        db_session.add(firm)
+        db_session.flush()
+        domain = Domain(
+            firm_id=firm.id,
+            domain="sharedwebsite.example",
+            registrable_domain="sharedwebsite.example",
+            website_url="https://sharedwebsite.example",
+            discovery_source="test",
+            verification_status="verified",
+        )
+        db_session.add(domain)
+        db_session.flush()
+        domains.append(domain)
+
+    jobs = [
+        CrawlJob(
+            dedupe_key=f"shared-site-crawl:{index}",
+            job_type="crawl",
+            domain_id=domain.id,
+            firm_id=domain.firm_id,
+            status="queued",
+        )
+        for index, domain in enumerate(domains)
+    ]
+    db_session.add_all(jobs)
+    db_session.add(PipelineState(id=1, mode="running"))
+    db_session.commit()
+
+    first = claim_next_job(db_session, "worker-a")
+    second = claim_next_job(db_session, "worker-b")
+
+    assert first is not None
+    assert second is None
+    assert db_session.get(CrawlJob, jobs[0].id).status == "running"
+    assert db_session.get(CrawlJob, jobs[1].id).status == "queued"
