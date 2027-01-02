@@ -216,3 +216,63 @@ def test_verified_domain_refresh_requeues_completed_child_job_after_partial_swee
     assert db_session.get(CrawlJob, child.id).status == "queued"
     assert db_session.get(CrawlJob, child.id).attempts == 0
     assert db_session.get(CrawlJob, child.id).completed_at is None
+
+
+def test_common_crawl_enrichment_is_skipped_when_verified_email_exists(db_session, monkeypatch):
+    firm = _firm(db_session)
+    domain = Domain(
+        firm_id=firm.id,
+        domain="earlyexit.example",
+        registrable_domain="earlyexit.example",
+        website_url="https://earlyexit.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.commit()
+
+    calls = []
+    monkeypatch.setattr(worker, "crawl_verified_domain", lambda *_args: {"pages": 1, "emails": 1})
+    monkeypatch.setattr(
+        worker,
+        "seed_common_crawl_urls",
+        lambda *_args: calls.append("common_crawl") or 0,
+    )
+
+    result = worker.process_job(
+        db_session,
+        SimpleNamespace(job_type="crawl", domain_id=domain.id, id=22331),
+    )
+
+    assert result["common_crawl_skipped_after_email"] is True
+    assert calls == []
+
+
+def test_common_crawl_enrichment_runs_only_after_no_verified_email(db_session, monkeypatch):
+    firm = _firm(db_session)
+    domain = Domain(
+        firm_id=firm.id,
+        domain="fallbackcrawl.example",
+        registrable_domain="fallbackcrawl.example",
+        website_url="https://fallbackcrawl.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.commit()
+
+    calls = []
+    monkeypatch.setattr(worker, "crawl_verified_domain", lambda *_args: {"pages": 20, "emails": 0})
+    monkeypatch.setattr(
+        worker,
+        "seed_common_crawl_urls",
+        lambda *_args: calls.append("common_crawl") or 2,
+    )
+
+    result = worker.process_job(
+        db_session,
+        SimpleNamespace(job_type="crawl", domain_id=domain.id, id=22332),
+    )
+
+    assert result["common_crawl_urls_seeded"] == 2
+    assert calls == ["common_crawl"]
