@@ -1,0 +1,89 @@
+"""PostgreSQL-only tests for the production job-claiming protocol.
+
+Set TEST_DATABASE_URL to a disposable database. The GitHub Actions job provisions
+an ephemeral PostgreSQL service for this module.
+"""
+import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.jobs import claim_next_job
+from app.models import Base, CrawlJob, Domain, Firm, PipelineState
+
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
+
+
+@pytest.fixture
+def postgres_sessions():
+    if not TEST_DATABASE_URL:
+        pytest.skip("TEST_DATABASE_URL is not configured")
+    engine = create_engine(TEST_DATABASE_URL, pool_pre_ping=True)
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        yield factory
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def _create_firm_and_domain(db, suffix: str):
+    firm = Firm(
+        name=f"Concurrent Firm {suffix}",
+        normalized_name=f"concurrent firm {suffix}",
+        identity_key=f"postgres-concurrent:{suffix}",
+        city="New York",
+        state="NY",
+    )
+    db.add(firm)
+    db.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain=f"{suffix}.example",
+        registrable_domain=f"{suffix}.example",
+        website_url=f"https://{suffix}.example",
+        discovery_source="postgres-integration-test",
+        verification_status="verified",
+    )
+    db.add(domain)
+    db.flush()
+    return firm, domain
+
+
+def test_postgres_workers_cannot_claim_same_domain_concurrently(postgres_sessions):
+    with postgres_sessions() as db:
+        db.add(PipelineState(id=1, mode="running"))
+        firm, domain = _create_firm_and_domain(db, "same-domain")
+        for number in (1, 2):
+            db.add(
+                CrawlJob(
+                    dedupe_key=f"postgres-same-domain:{number}",
+                    job_type="crawl",
+                    firm_id=firm.id,
+                    domain_id=domain.id,
+                    status="queued",
+                )
+            )
+        db.commit()
+
+    barrier = Barrier(2)
+
+    def claim(worker_id: str):
+        with postgres_sessions() as db:
+            barrier.wait(timeout=10)
+            job = claim_next_job(db, worker_id)
+            return job.id if job else None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, ("postgres-worker-a", "postgres-worker-b")))
+
+    assert sum(result is not None for result in results) == 1
+
+    with postgres_sessions() as db:
+        jobs = db.query(CrawlJob).filter(CrawlJob.job_type == "crawl").all()
+        assert sorted(job.status for job in jobs) == ["queued", "running"]
