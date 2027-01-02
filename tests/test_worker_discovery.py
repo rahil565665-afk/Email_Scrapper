@@ -173,3 +173,46 @@ def test_worker_schedules_delayed_recheck_after_transient_failures(db_session, m
     assert result["retryable"] == 1
     assert retry.status == "queued"
     assert retry.next_retry_at is not None
+
+
+
+def test_verified_domain_refresh_requeues_completed_child_job_after_partial_sweep(db_session):
+    from app.models import CrawlJob, CrawlUrl, Domain, Firm, utcnow
+
+    firm = _firm(db_session)
+    domain = Domain(
+        firm_id=firm.id,
+        domain="refreshretry.example",
+        registrable_domain="refreshretry.example",
+        website_url="https://refreshretry.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    url = CrawlUrl(
+        domain_id=domain.id,
+        url="https://refreshretry.example/contact",
+        depth=1,
+        status="completed",
+    )
+    child = CrawlJob(
+        dedupe_key=f"crawl:{domain.id}:email-quality-refresh:v1",
+        job_type="crawl",
+        firm_id=firm.id,
+        domain_id=domain.id,
+        status="completed",
+        attempts=1,
+        completed_at=utcnow(),
+    )
+    db_session.add_all([url, child])
+    db_session.commit()
+
+    result = worker.refresh_verified_domain_crawls(db_session)
+
+    assert result["domains_checked"] == 1
+    assert result["crawl_jobs_queued"] == 1
+    assert db_session.get(CrawlUrl, url.id).status == "queued"
+    assert db_session.get(CrawlJob, child.id).status == "queued"
+    assert db_session.get(CrawlJob, child.id).attempts == 0
+    assert db_session.get(CrawlJob, child.id).completed_at is None
