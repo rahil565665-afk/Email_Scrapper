@@ -111,7 +111,7 @@ When the email counter is non-zero, use the dashboard export action or open:
 http://localhost:8000/api/export.csv
 ```
 
-The endpoint streams CSV data, removes suppressed contacts, and deduplicates repeated observations for the same email/firm pair. The same generic address can remain associated with two different firms when there is evidence for each.
+The endpoint streams CSV data, removes suppressed contacts, and returns **at most one selected email address per registrable website**. The selector requires valid syntax, resolved DNS, and an explicit MX record. When several qualified addresses are published, it prefers general business contacts, then client-intake contacts, then other categories, using extraction confidence and source method as tie-breakers. Alternative published addresses may remain in the private observation ledger as source evidence, but they are not emitted as separate website results.
 
 If the CSV contains only a header, the export route may be functioning correctly while the database still has zero discovered email records. Check the dashboard's email count and recent worker logs. Do not interpret a blank CSV as proof that the statewide import produced emails.
 
