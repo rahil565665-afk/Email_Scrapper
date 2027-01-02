@@ -7,7 +7,7 @@ from app.normalize import normalize_address, normalize_phone, normalize_url, nor
 NON_FIRM_WEBSITE_DOMAINS = {
     "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com",
     "youtube.com", "youtu.be", "yelp.com", "avvo.com", "justia.com",
-    "lawyers.com", "findlaw.com", "martindale.com", "superlawyers.com",
+    "lawyers.com", "lawyer.com", "findlaw.com", "martindale.com", "superlawyers.com",
     "nolo.com", "lawinfo.com",
 }
 
