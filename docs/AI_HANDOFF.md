@@ -110,7 +110,8 @@ The feature branch now uses a fast-first, one-verified-contact-per-site crawl pa
 - The first page request no longer incurs an artificial sleep; the configured delay is preserved between further requests to the same site. No parallel requests are issued to a single website.
 - Optional Common Crawl seeding is performed only when the ordinary crawl did not find a verified address.
 - Worker and crawler logs include queue wait, total runtime, robots/sitemap/page-fetch/DNS-validation timings. Use these to distinguish backlog from slow target sites or DNS.
-- Multiple worker replicas can process different sites concurrently, while queue logic still serializes a single domain. Increase replicas gradually after measuring host resources.
+- Multiple worker replicas can process different sites concurrently, while queue logic serializes by registrable website (including separate firm records that point to the same domain). Increase replicas gradually after measuring host resources.
+- Common Crawl URL-index enrichment is deferred until the ordinary crawl has no verified address and no ordinary queued pages remain; this avoids delaying contact-page results or sitemap/internal-page work.
 
 New settings in `app/config.py` / `.env.example`: `CRAWL_FAST_PAGE_LIMIT=4`, `CRAWL_SITEMAP_TIMEOUT_SECONDS=4`, `CRAWL_SITEMAP_MAX_DOCUMENTS=2`, and `CRAWL_SITEMAP_MAX_URLS=50`. Existing `.env` files can omit them and use these code defaults.
 
