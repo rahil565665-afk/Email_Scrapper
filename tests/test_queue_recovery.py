@@ -81,7 +81,11 @@ def test_two_workers_do_not_claim_crawl_jobs_for_same_domain(db_session):
     assert claimed is not None
     assert claimed.domain_id == domain.id
     assert claim_next_job(db_session, "worker-b") is None
-    assert db_session.get(CrawlJob, second.id).status == "queued"
+    statuses = {
+        db_session.get(CrawlJob, first.id).status,
+        db_session.get(CrawlJob, second.id).status,
+    }
+    assert statuses == {"running", "queued"}
 
 
 def test_running_job_with_missing_lease_is_recovered(db_session):
