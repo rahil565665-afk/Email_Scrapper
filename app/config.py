@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     crawl_max_depth: int = 3
     crawl_request_delay_seconds: float = 1.0
     crawl_timeout_seconds: float = 15.0
+    # Try the homepage/contact paths first; only consult the sitemap when
+    # those fast, high-signal pages have not produced an MX-verified address.
+    crawl_fast_page_limit: int = 4
+    crawl_sitemap_timeout_seconds: float = 4.0
+    crawl_sitemap_max_documents: int = 2
+    crawl_sitemap_max_urls: int = 50
     crawl_max_response_bytes: int = 3_145_728
     crawl_pdf_max_pages: int = 25
     crawl_max_redirects: int = 5
