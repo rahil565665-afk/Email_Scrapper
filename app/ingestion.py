@@ -23,25 +23,77 @@ def _safe(x):
     if isinstance(x,dict): return {str(k):_safe(v) for k,v in x.items()}
     if isinstance(x,list): return [_safe(v) for v in x]
     return x if isinstance(x,(str,int,float,bool,type(None))) else str(x)
-def iter_dataset(path,fmt):
-    if fmt=="csv":
-        with open(path,encoding="utf-8-sig",newline="") as f:
-            for row in csv.DictReader(f): yield canonicalize(dict(row))
-    elif fmt=="json":
-        with open(path,"rb") as f:
-            first=f.read(1); f.seek(0)
-            if first==b"[" and ijson:
-                for row in ijson.items(f,"item"):
-                    if isinstance(row,dict): yield canonicalize(row)
-            elif first==b"[":
-                for row in json.load(f):
-                    if isinstance(row,dict): yield canonicalize(row)
+def iter_dataset(path, fmt):
+    if fmt == "csv":
+        with open(path, encoding="utf-8-sig", newline="") as source:
+            for row in csv.DictReader(source):
+                yield canonicalize(dict(row))
+        return
+
+    if fmt != "json":
+        raise ValueError("Only CSV and JSON imports are supported")
+
+    with open(path, "rb") as source:
+        first_non_whitespace = None
+        while byte := source.read(1):
+            if not byte.isspace():
+                first_non_whitespace = byte
+                break
+        source.seek(0)
+
+        if first_non_whitespace == b"[":
+            if ijson:
+                for row in ijson.items(source, "item"):
+                    if isinstance(row, dict):
+                        yield canonicalize(row)
             else:
-                for line in f:
+                for row in json.load(source):
+                    if isinstance(row, dict):
+                        yield canonicalize(row)
+            return
+
+        if first_non_whitespace == b"{":
+            first_line = source.readline()
+            try:
+                first_record = json.loads(first_line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # A multi-line single-object JSON document is not JSONL.
+                source.seek(0)
+                if ijson:
+                    for row in ijson.items(source, ""):
+                        if isinstance(row, dict):
+                            yield canonicalize(row)
+                else:
+                    row = json.load(source)
+                    if isinstance(row, dict):
+                        yield canonicalize(row)
+                    elif isinstance(row, list):
+                        for item in row:
+                            if isinstance(item, dict):
+                                yield canonicalize(item)
+                return
+
+            if isinstance(first_record, dict):
+                yield canonicalize(first_record)
+                for line in source:
                     if line.strip():
-                        row=json.loads(line)
-                        if isinstance(row,dict): yield canonicalize(row)
-    else: raise ValueError("Only CSV and JSON imports are supported")
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            yield canonicalize(row)
+            elif isinstance(first_record, list):
+                for row in first_record:
+                    if isinstance(row, dict):
+                        yield canonicalize(row)
+            return
+
+        # JSON Lines whose first record is not an object are still parsed
+        # line-by-line; only dictionary records are valid source rows.
+        for line in source:
+            if line.strip():
+                row = json.loads(line)
+                if isinstance(row, dict):
+                    yield canonicalize(row)
+
 def enqueue(db,key,job_type,firm_id=None,domain_id=None,source_import_id=None,priority=0):
     old=db.scalar(select(CrawlJob).where(CrawlJob.dedupe_key==key))
     if old:
