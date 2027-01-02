@@ -163,7 +163,7 @@ def process_job(db,job):
             .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "queued")
             .limit(1)
         )
-        if pending_url_id is not None:
+        if pending_url_id is not None and not result.get("blocked"):
             continuation_key = f"crawl:{domain.id}:continuation:{job.id}"
             enqueue(
                 db,
