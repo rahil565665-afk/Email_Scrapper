@@ -768,7 +768,7 @@ def _candidate_site_identity(
 
     city = normalize_name(firm.city)
     city_match_on_page = bool(city and len(city) >= 4 and city in body_normalized)
-    body_digits = re.sub(r"\\D", "", body)
+    body_digits = re.sub(r"\D", "", body)
     firm_phone = normalize_phone(firm.phone)
     phone_match_on_page = bool(firm_phone and firm_phone in body_digits)
     firm_zip = normalize_zip(firm.zip_code)
