@@ -334,6 +334,7 @@ def stats(db:Session=Depends(get_db)):
             select(func.count(func.distinct(Email.id))).where(
                 Email.syntax_status == "valid",
                 Email.mx_status == "mx_found",
+                ~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)),
                 *[
                     condition
                     for blocked_domain in NON_BUSINESS_EMAIL_DOMAINS
