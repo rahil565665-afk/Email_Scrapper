@@ -87,3 +87,37 @@ def test_postgres_workers_cannot_claim_same_domain_concurrently(postgres_session
     with postgres_sessions() as db:
         jobs = db.query(CrawlJob).filter(CrawlJob.job_type == "crawl").all()
         assert sorted(job.status for job in jobs) == ["queued", "running"]
+
+
+
+def test_postgres_workers_create_singleton_pipeline_state_safely(postgres_sessions):
+    with postgres_sessions() as db:
+        for suffix in ("fresh-a", "fresh-b"):
+            firm, domain = _create_firm_and_domain(db, suffix)
+            db.add(
+                CrawlJob(
+                    dedupe_key=f"postgres-fresh-state:{suffix}",
+                    job_type="discover",
+                    firm_id=firm.id,
+                    status="queued",
+                )
+            )
+        db.commit()
+
+    barrier = Barrier(2)
+
+    def claim(worker_id: str):
+        with postgres_sessions() as db:
+            barrier.wait(timeout=10)
+            job = claim_next_job(db, worker_id)
+            return job.id if job else None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, ("fresh-worker-a", "fresh-worker-b")))
+
+    assert all(result is not None for result in results)
+    assert len(set(results)) == 2
+
+    with postgres_sessions() as db:
+        assert db.query(PipelineState).count() == 1
+        assert db.query(CrawlJob).filter(CrawlJob.status == "running").count() == 2
