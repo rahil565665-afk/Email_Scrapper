@@ -430,3 +430,102 @@ def test_existing_verified_site_contact_skips_all_network_requests(db_session, m
     assert result["emails"] == 1
     assert result["already_had_verified_email"] is True
     assert result["duration_seconds"] < 1.0
+
+
+def test_clean_url_excludes_static_assets_but_keeps_public_pdfs():
+    from app.crawler import _clean_url
+
+    blocked_suffixes = (
+        ".webp", ".svg", ".avif", ".css", ".js", ".mjs",
+        ".woff2", ".ttf", ".mp4", ".webm", ".mp3",
+        ".jpg", ".png", ".zip", ".docx",
+    )
+    for suffix in blocked_suffixes:
+        assert _clean_url(f"https://example.com/assets/file{suffix}") is None
+
+    assert _clean_url("https://example.com/contact.pdf") == "https://example.com/contact.pdf"
+    assert _clean_url("https://example.com/contact") == "https://example.com/contact"
+
+
+def test_crawler_skips_already_queued_static_assets_without_fetching_them(db_session, monkeypatch):
+    from app import crawler
+    from app.models import CrawlUrl, Domain, Firm
+
+    firm = Firm(
+        name="Static Asset Law",
+        normalized_name="static asset law",
+        identity_key="test:static-asset-law",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="staticassetlaw.example",
+        registrable_domain="staticassetlaw.example",
+        website_url="https://staticassetlaw.example/",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    media = CrawlUrl(
+        domain_id=domain.id,
+        url="https://staticassetlaw.example/wp-content/uploads/team.webp",
+        depth=2,
+        priority=200,
+        status="queued",
+    )
+    contact = CrawlUrl(
+        domain_id=domain.id,
+        url="https://staticassetlaw.example/contact",
+        depth=1,
+        priority=100,
+        status="queued",
+    )
+    db_session.add_all([media, contact])
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    fetched = []
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda *_args: AllowRobots())
+    monkeypatch.setattr(crawler, "_common_contact_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler, "_sitemap_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        crawler,
+        "_get_limited",
+        lambda _client, url, _limit: (
+            fetched.append(url)
+            or SimpleNamespace(
+                status_code=200,
+                url=url,
+                headers={"content-type": "text/html"},
+                content=b"<html><body>No published email</body></html>",
+                text="<html><body>No published email</body></html>",
+            )
+        ),
+    )
+    monkeypatch.setattr(crawler, "extract_emails", lambda *_args: [])
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert fetched == ["https://staticassetlaw.example/contact"]
+    assert result["page_requests"] == 1
+    assert result["pages"] == 1
+    db_session.refresh(media)
+    assert media.status == "skipped"
+    assert media.last_error == "Non-page static asset URL excluded from crawling"
