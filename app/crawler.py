@@ -380,7 +380,7 @@ def crawl_verified_domain(db,domain):
         while pages<settings.crawl_max_pages:
             row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc()).limit(1))
             if not row:
-                if not sitemap_seeded and not found_verified_email and pages >= settings.crawl_fast_page_limit:
+                if not sitemap_seeded and not found_verified_email and pages > 0:
                     sitemap_seeded=True
                     sitemap_started=time.monotonic()
                     sitemap_urls=_sitemap_urls(client,root,base,robots)
