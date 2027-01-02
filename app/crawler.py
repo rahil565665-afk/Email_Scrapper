@@ -343,7 +343,7 @@ def crawl_verified_domain(db,domain):
                 domain_id=domain.id,url=seed_url,depth=1,priority=priority,status="queued")
             db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
         db.commit()
-        pages=emails=0
+        pages=0
         visited=set()
         while pages<settings.crawl_max_pages:
             row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc()).limit(1))
@@ -407,13 +407,33 @@ def crawl_verified_domain(db,domain):
             else:
                 page.http_status=response.status_code; page.content_type=ctype; page.crawl_timestamp=utcnow()
             for item in extract_emails(page_document,final_url):
+                # Never create a result from an address that has not passed
+                # syntax validation and a positive, explicit MX lookup.
+                if db.scalar(
+                    select(SuppressionEntry.id).where(
+                        SuppressionEntry.normalized_email == item.normalized_email
+                    )
+                ) is not None:
+                    continue
                 email=db.scalar(select(Email).where(Email.normalized_email==item.normalized_email))
-                if not email:
+                if email is None:
                     status=validate_business_email(item.normalized_email)
+                    if (
+                        status.syntax_status != "valid"
+                        or status.dns_status != "resolved"
+                        or status.mx_status != "mx_found"
+                    ):
+                        continue
                     email=Email(normalized_email=item.normalized_email,syntax_status=status.syntax_status,
                                 dns_status=status.dns_status,mx_status=status.mx_status); db.add(email); db.flush()
                 else:
                     _refresh_email_validation_if_needed(email)
+                    if (
+                        email.syntax_status != "valid"
+                        or email.dns_status != "resolved"
+                        or email.mx_status != "mx_found"
+                    ):
+                        continue
                 obs=db.scalar(select(EmailObservation).where(EmailObservation.email_id==email.id,EmailObservation.page_id==page.id))
                 if obs:
                     obs.last_seen=utcnow()
@@ -422,7 +442,6 @@ def crawl_verified_domain(db,domain):
                         source_url=final_url,original_representation=item.original_representation[:500],
                         extraction_method=item.extraction_method,context_snippet=item.context_snippet[:1000],
                         confidence_score=item.confidence_score,email_category=item.email_category))
-                    emails+=1
             row.status="completed"; row.last_error=None
             pages+=1
             next_urls=[]
@@ -439,4 +458,18 @@ def crawl_verified_domain(db,domain):
                 db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
             db.commit()
         domain.last_crawled_at=utcnow(); db.commit()
-        return {"pages":pages,"emails":emails}
+        # The public result is one qualifying contact per website, regardless
+        # of how many alternative addresses were observed across its pages.
+        has_verified_contact = db.scalar(
+            select(EmailObservation.id)
+            .join(Email, Email.id == EmailObservation.email_id)
+            .where(
+                EmailObservation.domain_id == domain.id,
+                Email.syntax_status == "valid",
+                Email.dns_status == "resolved",
+                Email.mx_status == "mx_found",
+                ~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)),
+            )
+            .limit(1)
+        ) is not None
+        return {"pages": pages, "emails": int(has_verified_contact)}
