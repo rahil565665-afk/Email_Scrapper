@@ -171,13 +171,12 @@ docker compose up -d --force-recreate api worker
 
 # Add a second worker after confirming the first worker is stable
 docker compose up -d --scale worker=2
-```
-
-A second worker processes a different website in parallel; the queue still prevents two workers from crawling the same website at once. This increases overall multi-site throughput, not the request rate to any single firm's website. Watch Docker memory/CPU and PostgreSQL load before adding more workers. Keep the configured per-site request delay and robots policy intact.
 
 # Stop the application but KEEP database and uploaded files
 docker compose down
 ```
+
+A second worker processes a different website in parallel; the queue still prevents two workers from crawling the same website at once. This increases overall multi-site throughput, not the request rate to any single firm's website. Watch Docker memory/CPU and PostgreSQL load before adding more workers. Keep the configured per-site request delay and robots policy intact.
 
 Do not use `docker compose down -v` for routine shutdowns or updates: `-v` deletes the PostgreSQL and import-storage volumes.
 
