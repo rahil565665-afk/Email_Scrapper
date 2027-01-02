@@ -3,7 +3,9 @@ import re
 from dataclasses import dataclass
 from urllib.parse import unquote
 
+import tldextract
 from bs4 import BeautifulSoup
+from email_validator import EmailNotValidError, validate_email
 
 EMAIL_RE = re.compile(
     r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![A-Z0-9.-])",
@@ -13,6 +15,12 @@ OBFUSCATED_RE = re.compile(
     r"(?i)([a-z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\s+at\s+)\s*"
     r"([a-z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\s+dot\s+)\s*([a-z]{2,})"
 )
+NON_BUSINESS_EMAIL_DOMAINS = ("wixpress.com", "wixstatic.com", "sentry.io")
+ASSET_FILE_TLDS = {
+    "jpg", "jpeg", "png", "gif", "webp", "svg", "ico", "css", "js",
+    "woff", "woff2", "ttf", "eot", "map",
+}
+_SUFFIX_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
 
 
 @dataclass(frozen=True)
@@ -38,21 +46,33 @@ def classify_email(email: str) -> str:
     return "unclassified"
 
 
+def is_non_business_infrastructure_domain(domain: str) -> bool:
+    candidate = domain.casefold().rstrip(".")
+    return any(candidate == blocked or candidate.endswith("." + blocked) for blocked in NON_BUSINESS_EMAIL_DOMAINS)
+
+
 def _clean_email(raw: str) -> str | None:
     value = unquote(html.unescape(raw)).strip().strip(".,;:<>\"'()[]{}")
     value = value.replace("mailto:", "").split("?", 1)[0].strip().lower()
     if len(value) > 320 or ".." in value or value.count("@") != 1:
         return None
-    local, domain = value.rsplit("@", 1)
-    if not local or not domain or domain.startswith(".") or domain.endswith("."):
+    try:
+        validated = validate_email(value, check_deliverability=False)
+    except EmailNotValidError:
         return None
-    if any(char.isspace() for char in value):
+    normalized = validated.normalized.casefold()
+    _local, domain = normalized.rsplit("@", 1)
+    if is_non_business_infrastructure_domain(domain):
         return None
-    return value
+    suffix_parts = _SUFFIX_EXTRACTOR(domain)
+    if not suffix_parts.domain or not suffix_parts.suffix:
+        return None
+    if suffix_parts.suffix.casefold() in ASSET_FILE_TLDS:
+        return None
+    return normalized
 
 
 def _decode_cloudflare_email(value: str) -> str | None:
-    """Decode Cloudflare's public data-cfemail XOR representation."""
     try:
         encoded = bytes.fromhex(value.strip())
         if len(encoded) < 2:
@@ -64,7 +84,7 @@ def _decode_cloudflare_email(value: str) -> str | None:
 
 
 def extract_emails(document: str, page_url: str = "") -> list[ExtractedEmail]:
-    """Extract published professional email strings from HTML or extracted document text."""
+    """Extract published contacts without scanning arbitrary JavaScript/raw markup."""
     soup = BeautifulSoup(document, "lxml")
     found: dict[str, ExtractedEmail] = {}
 
@@ -74,17 +94,9 @@ def extract_emails(document: str, page_url: str = "") -> list[ExtractedEmail]:
             return
         found.setdefault(
             email,
-            ExtractedEmail(
-                email,
-                raw[:500],
-                method,
-                context[:240],
-                confidence,
-                classify_email(email),
-            ),
+            ExtractedEmail(email, raw[:500], method, context[:240], confidence, classify_email(email)),
         )
 
-    # Parse mailto links, including links containing more than one recipient.
     for anchor in soup.select('a[href^="mailto:"]'):
         href = anchor.get("href", "")
         raw = href[7:].split("?", 1)[0]
@@ -96,19 +108,13 @@ def extract_emails(document: str, page_url: str = "") -> list[ExtractedEmail]:
         else:
             add(raw, "mailto", label or href, 1.0)
 
-    # Cloudflare Email Address Obfuscation.
     for tag in soup.select("[data-cfemail]"):
         decoded = _decode_cloudflare_email(str(tag.get("data-cfemail") or ""))
         if decoded:
             add(decoded, "cloudflare_obfuscation", tag.get_text(" ", strip=True), 0.98)
 
-    # Contact widgets and accessibility markup may put the email in attributes.
-    attribute_names = (
-        "data-email", "data-mail", "data-contact-email", "data-recipient",
-        "aria-label", "title", "content",
-    )
     for tag in soup.find_all(True):
-        for attribute in attribute_names:
+        for attribute in ("data-email", "data-mail", "data-contact-email", "data-recipient", "aria-label", "title", "content"):
             value = tag.get(attribute)
             if not value:
                 continue
@@ -118,45 +124,19 @@ def extract_emails(document: str, page_url: str = "") -> list[ExtractedEmail]:
                 for match in EMAIL_RE.findall(text_value):
                     add(match, "html_attribute", text_value, 0.96)
                 for match in OBFUSCATED_RE.finditer(text_value):
-                    add(
-                        f"{match.group(1)}@{match.group(2)}.{match.group(3)}",
-                        "obfuscated_attribute",
-                        match.group(0),
-                        0.86,
-                    )
+                    add(f"{match.group(1)}@{match.group(2)}.{match.group(3)}", "obfuscated_attribute", match.group(0), 0.86)
 
-    # JSON-LD can contain contactPoint.email and organization email values.
     for script in soup.select('script[type="application/ld+json"]'):
         script_text = script.get_text(" ", strip=True)
         for match in EMAIL_RE.findall(script_text):
             add(match, "json_ld", script_text, 0.98)
 
-    # Visible text includes page footers, headers, and contact information.
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
-    visible_text = soup.get_text(" ", strip=True)
-    page_text = html.unescape(visible_text)
+    page_text = html.unescape(soup.get_text(" ", strip=True))
     for match in EMAIL_RE.findall(page_text):
         start = max(0, page_text.lower().find(match.lower()) - 80)
         add(match, "visible_text", page_text[start:start + 240], 0.95)
     for match in OBFUSCATED_RE.finditer(page_text):
-        add(
-            f"{match.group(1)}@{match.group(2)}.{match.group(3)}",
-            "obfuscated_text",
-            match.group(0),
-            0.86,
-        )
-
-    # Some CMS widgets keep contact strings in inline configuration attributes.
-    decoded_source = html.unescape(document)
-    for match in EMAIL_RE.findall(decoded_source):
-        add(match, "source_markup", decoded_source[:240], 0.90)
-    for match in OBFUSCATED_RE.finditer(decoded_source):
-        add(
-            f"{match.group(1)}@{match.group(2)}.{match.group(3)}",
-            "obfuscated_markup",
-            match.group(0),
-            0.84,
-        )
-
+        add(f"{match.group(1)}@{match.group(2)}.{match.group(3)}", "obfuscated_text", match.group(0), 0.86)
     return list(found.values())

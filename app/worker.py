@@ -4,11 +4,11 @@ from app.commoncrawl import seed_common_crawl_urls
 from app.crawler import crawl_verified_domain
 from app.db import SessionLocal
 from app.discovery import discover_candidates
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.ingestion import process_import, enqueue
 from app.jobs import claim_next_job, complete_job, fail_job, renew_lease, write_heartbeat
-from app.models import CrawlUrl, Domain, DomainCandidate, Firm, utcnow
+from app.models import CrawlJob, CrawlUrl, Domain, DomainCandidate, Firm, utcnow
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"),format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log=logging.getLogger("email_scrapper.worker")
 class LeaseKeeper(threading.Thread):
@@ -143,6 +143,8 @@ def process_job(db,job):
         from app.nys_source import recheck_skipped_website_candidates
 
         return recheck_skipped_website_candidates(db)
+    if job.job_type == "refresh_verified_crawls":
+        return refresh_verified_domain_crawls(db)
     if job.job_type == "crawl":
         domain = db.get(Domain, job.domain_id)
         if not domain:
@@ -249,10 +251,68 @@ def _queue_skipped_candidate_recheck() -> None:
         db.close()
 
 
+
+
+def refresh_verified_domain_crawls(db) -> dict[str, int]:
+    """Requeue completed URLs and refresh already verified websites once."""
+    totals = {"domains_checked": 0, "crawl_jobs_queued": 0, "active_jobs_reused": 0}
+    domains = db.scalars(
+        select(Domain).where(Domain.verification_status == "verified").order_by(Domain.id)
+    ).all()
+    for index, domain in enumerate(domains, start=1):
+        totals["domains_checked"] += 1
+        db.execute(
+            update(CrawlUrl)
+            .where(CrawlUrl.domain_id == domain.id, CrawlUrl.status == "completed")
+            .values(status="queued", last_error=None)
+        )
+        active_job = db.scalar(
+            select(CrawlJob.id).where(
+                CrawlJob.domain_id == domain.id,
+                CrawlJob.job_type == "crawl",
+                CrawlJob.status.in_(("queued", "retryable", "running")),
+            ).limit(1)
+        )
+        if active_job:
+            totals["active_jobs_reused"] += 1
+        else:
+            enqueue(
+                db, f"crawl:{domain.id}:email-quality-refresh:v1", "crawl",
+                firm_id=domain.firm_id, domain_id=domain.id, priority=75,
+            )
+            totals["crawl_jobs_queued"] += 1
+        if index % 25 == 0:
+            db.commit()
+    db.commit()
+    log.info("Verified-domain email quality refresh queued: %s", totals)
+    return totals
+
+
+def _queue_verified_domain_refresh() -> None:
+    """Queue one durable re-crawl sweep after the parser/validation improvements."""
+    db = SessionLocal()
+    try:
+        verified_id = db.scalar(
+            select(Domain.id).where(Domain.verification_status == "verified").limit(1)
+        )
+        if verified_id is not None:
+            enqueue(
+                db, "refresh-verified-domains-after-email-quality-v1",
+                "refresh_verified_crawls", priority=70,
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+        log.exception("Could not queue verified-domain email quality refresh")
+    finally:
+        db.close()
+
+
 def main():
     worker_id=f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"; log.info("Worker started: %s",worker_id)
     _queue_legacy_candidate_resolution()
     _queue_skipped_candidate_recheck()
+    _queue_verified_domain_refresh()
     while True:
         try:
             if not run_once(worker_id): time.sleep(settings.worker_poll_seconds)

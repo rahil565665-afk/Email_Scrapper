@@ -20,6 +20,7 @@ from app.jobs import pipeline_mode, set_pipeline_mode, retry_failed_jobs
 from app.models import (Firm, Domain, DomainCandidate, CrawlJob, Email, EmailObservation,
                         SuppressionEntry, SourceImport, ErrorLog, WorkerHeartbeat, AuditEvent, utcnow)
 from app.normalize import normalize_url, registrable_domain
+from app.extraction import NON_BUSINESS_EMAIL_DOMAINS
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
 log=logging.getLogger("email_scrapper.api")
@@ -324,7 +325,21 @@ def stats(db:Session=Depends(get_db)):
         "pending_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="pending")) or 0,
         "auto_skipped_candidates":db.scalar(select(func.count()).select_from(DomainCandidate).where(DomainCandidate.review_status=="auto_skipped")) or 0,
         "crawled_domains":db.scalar(select(func.count(func.distinct(Domain.id))).join(CrawlJob, CrawlJob.domain_id==Domain.id).where(CrawlJob.status=="completed",CrawlJob.job_type=="crawl")) or 0,
-        "emails":count(Email),"observations":count(EmailObservation),"suppressed":count(SuppressionEntry),
+        "emails":db.scalar(
+            select(func.count(func.distinct(Email.id))).where(
+                Email.syntax_status == "valid",
+                Email.mx_status == "mx_found",
+                *[
+                    condition
+                    for blocked_domain in NON_BUSINESS_EMAIL_DOMAINS
+                    for condition in (
+                        ~Email.normalized_email.like(f"%@{blocked_domain}"),
+                        ~Email.normalized_email.like(f"%@%.{blocked_domain}"),
+                    )
+                ],
+            )
+        ) or 0,
+        "observations":count(EmailObservation),"suppressed":count(SuppressionEntry),
         "jobs":grouped,"failed_jobs":grouped.get("failed",0),"pipeline_mode":pipeline_mode(db)
     }
 
@@ -410,32 +425,40 @@ def review_candidate(candidate_id:int,decision:str,db:Session=Depends(get_db)):
     db.commit(); return {"status":row.review_status}
 
 def _email_observation_statement():
-    """Return one source observation per firm/email pair, keeping the earliest evidence.
-
-    A public address can appear on several pages of the same firm's website. The
-    email table is globally deduplicated, but observations are page-specific; this
-    window query prevents duplicate rows in the UI and CSV without collapsing a
-    shared address that is genuinely associated with two different firms.
-    """
+    """Return one high-confidence address per actual website/domain."""
     ranked_observations = (
         select(
             EmailObservation.id.label("observation_id"),
             func.row_number()
             .over(
-                partition_by=(EmailObservation.email_id, EmailObservation.firm_id),
+                partition_by=(EmailObservation.email_id, Domain.registrable_domain),
                 order_by=(EmailObservation.first_seen.asc(), EmailObservation.id.asc()),
             )
             .label("observation_rank"),
         )
+        .join(Domain, Domain.id == EmailObservation.domain_id)
         .subquery()
     )
+    blocked_domain_filters = []
+    for blocked_domain in NON_BUSINESS_EMAIL_DOMAINS:
+        blocked_domain_filters.extend(
+            (
+                ~Email.normalized_email.like(f"%@{blocked_domain}"),
+                ~Email.normalized_email.like(f"%@%.{blocked_domain}"),
+            )
+        )
     return (
         select(Email, EmailObservation, Firm, Domain)
         .join(EmailObservation, EmailObservation.email_id == Email.id)
         .join(ranked_observations, ranked_observations.c.observation_id == EmailObservation.id)
         .join(Firm, Firm.id == EmailObservation.firm_id)
         .join(Domain, Domain.id == EmailObservation.domain_id)
-        .where(ranked_observations.c.observation_rank == 1)
+        .where(
+            ranked_observations.c.observation_rank == 1,
+            Email.syntax_status == "valid",
+            Email.mx_status == "mx_found",
+            *blocked_domain_filters,
+        )
     )
 
 

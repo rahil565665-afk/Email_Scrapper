@@ -27,9 +27,9 @@ class Settings(BaseSettings):
     import_batch_size: int = 500
     max_import_bytes: int = 536_870_912
 
-    crawl_max_pages: int = 8
-    crawl_max_depth: int = 2
-    crawl_request_delay_seconds: float = 2.0
+    crawl_max_pages: int = 20
+    crawl_max_depth: int = 3
+    crawl_request_delay_seconds: float = 1.0
     crawl_timeout_seconds: float = 15.0
     crawl_max_response_bytes: int = 3_145_728
     crawl_pdf_max_pages: int = 25
