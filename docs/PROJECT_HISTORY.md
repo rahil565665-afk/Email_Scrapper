@@ -44,6 +44,10 @@ git log --oneline -- tests/
 
 The repository's Git history contains the full commit-level record. This document intentionally summarizes the engineering milestones rather than copying every one-line commit title.
 
+## Crawl-speed and one-contact optimization (2027-01-02)
+
+The email-crawl path was changed to reduce time-to-first-qualified-contact while retaining syntax, DNS, explicit MX, robots, same-site, SSRF, and request-delay checks. The crawler checks contact/team pages before optional sitemap discovery, stops after one qualifying address, skips repeat crawls for websites that already have an unsuppressed qualified contact, and defers Common Crawl until ordinary URLs are exhausted. It records stage timings and worker queue wait/runtime. Queue serialization now uses the registrable website so separate firm rows mapped to the same site cannot be crawled concurrently. Sitemap fallback has bounded timeout/document/URL limits. Regression tests cover early stop, deferred fallbacks, existing-result fast paths, deterministic URL priority, and shared-website queue locking.
+
 ## Pull-request structure
 
 At the time of this document update (2026-12-31), the work is organized as two open, unmerged PRs:
