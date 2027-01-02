@@ -93,7 +93,7 @@ def test_crawl_job_queues_continuation_when_more_urls_remain(db_session, monkeyp
     assert result["pages"] == 8
     assert result["emails"] == 0
     assert result["continuation_queued"] is True
-    assert result["common_crawl_urls_seeded"] == 0
+    assert result["common_crawl_deferred_pending_urls"] is True
     assert continuation.status == "queued"
     assert continuation.domain_id == domain.id
     assert continuation.firm_id == firm.id
