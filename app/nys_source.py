@@ -816,55 +816,106 @@ def _candidate_site_identity(
     }
 
 
-def recheck_skipped_website_candidates(db, limit: int = 1000) -> dict[str, int]:
-    """Content-check saved auto-skipped OSM websites and enqueue only verified firms."""
+def recheck_skipped_website_candidates(
+    db,
+    limit: int | None = None,
+    batch_size: int = 100,
+) -> dict[str, int]:
+    """Content-check every saved auto-skipped OSM site using bounded keyset batches.
+
+    Temporary network, DNS, rate-limit and server failures remain retryable for
+    up to three inspections. Permanent blocks and inconclusive identity matches
+    are checkpointed so later sweeps do not repeatedly hit the same site.
+    """
     from app.crawler import inspect_candidate_website
     from app.ingestion import enqueue
 
-    totals = {"checked": 0, "accepted": 0, "rejected_or_uncertain": 0, "unreachable": 0}
-    candidates = db.scalars(
-        select(DomainCandidate)
-        .where(
-            DomainCandidate.review_status == "auto_skipped",
-            DomainCandidate.source == "openstreetmap_geofabrik_ny",
-        )
-        .order_by(DomainCandidate.id)
-        .limit(max(1, min(limit, 5000)))
-    ).all()
+    totals = {
+        "checked": 0,
+        "accepted": 0,
+        "rejected_or_uncertain": 0,
+        "unreachable": 0,
+        "retryable": 0,
+    }
     duplicate_cache: dict[tuple[str, str], bool] = {}
+    last_id = 0
+    processed = 0
+    max_candidates = None if limit is None else max(1, min(int(limit), 5000))
+    batch_size = max(1, min(int(batch_size), 500))
 
-    for index, candidate in enumerate(candidates, start=1):
-        evidence = dict(candidate.evidence or {})
-        if evidence.get("website_recheck", {}).get("completed"):
-            continue
-        firm = db.get(Firm, candidate.firm_id)
-        url = normalize_url(candidate.candidate_url)
-        if not firm or not url or not _is_eligible_firm_website(url):
-            evidence["website_recheck"] = {
-                "completed": True,
-                "accepted": False,
-                "reason": "missing_firm_or_ineligible_website",
-            }
-            candidate.evidence = evidence
-            totals["rejected_or_uncertain"] += 1
-            continue
+    while max_candidates is None or processed < max_candidates:
+        page_size = batch_size if max_candidates is None else min(batch_size, max_candidates - processed)
+        candidates = db.scalars(
+            select(DomainCandidate)
+            .where(
+                DomainCandidate.review_status == "auto_skipped",
+                DomainCandidate.source == "openstreetmap_geofabrik_ny",
+                DomainCandidate.id > last_id,
+            )
+            .order_by(DomainCandidate.id)
+            .limit(page_size)
+        ).all()
+        if not candidates:
+            break
 
-        try:
-            site = inspect_candidate_website(url, max_pages=3)
-        except Exception as exc:
-            site = {"error": f"{type(exc).__name__}: {exc}"[:500], "pages": 0}
-        totals["checked"] += 1
-        if not site.get("pages"):
-            evidence["website_recheck"] = {
-                "completed": True,
-                "accepted": False,
-                "reason": "website_unreachable_or_not_crawlable",
-                "error": site.get("error"),
-                "blocked": bool(site.get("blocked")),
-            }
-            candidate.evidence = evidence
-            totals["unreachable"] += 1
-        else:
+        for candidate in candidates:
+            last_id = candidate.id
+            processed += 1
+            evidence = dict(candidate.evidence or {})
+            prior_check = dict(evidence.get("website_recheck") or {})
+            if prior_check.get("completed"):
+                continue
+
+            firm = db.get(Firm, candidate.firm_id)
+            url = normalize_url(candidate.candidate_url)
+            if not firm or not url or not _is_eligible_firm_website(url):
+                evidence["website_recheck"] = {
+                    "completed": True,
+                    "accepted": False,
+                    "reason": "missing_firm_or_ineligible_website",
+                }
+                candidate.evidence = evidence
+                totals["rejected_or_uncertain"] += 1
+                continue
+
+            try:
+                site = inspect_candidate_website(url, max_pages=3)
+            except Exception as exc:
+                site = {
+                    "error": f"{type(exc).__name__}: {exc}"[:500],
+                    "pages": 0,
+                    "retryable": bool(
+                        getattr(exc, "retryable", isinstance(exc, (httpx.TransportError, OSError)))
+                    ),
+                    "error_category": getattr(exc, "category", type(exc).__name__.lower()),
+                }
+
+            totals["checked"] += 1
+            if not site.get("pages"):
+                attempts = int(prior_check.get("attempts") or 0) + 1
+                retryable = bool(site.get("retryable")) and attempts < 3
+                evidence["website_recheck"] = {
+                    "completed": not retryable,
+                    "accepted": False,
+                    "reason": (
+                        "transient_failure_retry_scheduled"
+                        if retryable
+                        else "transient_failure_retry_exhausted"
+                        if site.get("retryable")
+                        else "website_unreachable_or_not_crawlable"
+                    ),
+                    "attempts": attempts,
+                    "error": site.get("error"),
+                    "error_category": site.get("error_category"),
+                    "blocked": bool(site.get("blocked")),
+                }
+                candidate.evidence = evidence
+                if retryable:
+                    totals["retryable"] += 1
+                else:
+                    totals["unreachable"] += 1
+                continue
+
             name_key = firm.normalized_name or normalize_name(firm.name)
             city_key = normalize_name(firm.city)
             cache_key = (name_key, city_key)
@@ -899,7 +950,10 @@ def recheck_skipped_website_candidates(db, limit: int = 1000) -> dict[str, int]:
                         registrable_domain=domain_name,
                         website_url=url,
                         discovery_source=candidate.source,
-                        confidence_score=max(candidate.confidence_score, float(match.get("header_score") or 0)),
+                        confidence_score=max(
+                            candidate.confidence_score,
+                            float(match.get("header_score") or 0),
+                        ),
                         verification_status="verified",
                         verification_evidence=evidence,
                     )
@@ -923,10 +977,8 @@ def recheck_skipped_website_candidates(db, limit: int = 1000) -> dict[str, int]:
             else:
                 totals["rejected_or_uncertain"] += 1
 
-        if index % 10 == 0:
-            db.commit()
+        db.commit()
 
-    db.commit()
     log.info("Skipped website candidate recheck finished: %s", totals)
     return totals
 
