@@ -270,7 +270,17 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
     base = registrable_domain(url)
     headers = {"User-Agent": settings.crawl_user_agent, "Accept": "text/html,application/xhtml+xml"}
     timeout = httpx.Timeout(settings.crawl_timeout_seconds)
-    result = {"title": "", "headings": [], "description": "", "text": "", "pages": 0, "blocked": False}
+    result = {
+        "title": "",
+        "headings": [],
+        "description": "",
+        "text": "",
+        "pages": 0,
+        "blocked": False,
+        "last_http_status": None,
+        "last_content_type": None,
+        "last_final_url": None,
+    }
     try:
         with httpx.Client(
             headers=headers,
@@ -300,6 +310,11 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
                     time.sleep(settings.crawl_request_delay_seconds)
                 response = _get_limited(client, target, settings.crawl_max_response_bytes)
                 visited.add(target)
+                result["last_http_status"] = response.status_code
+                result["last_final_url"] = str(response.url)
+                result["last_content_type"] = (
+                    response.headers.get("content-type", "").split(";")[0].lower()
+                )
                 if response.status_code == 429:
                     retry = response.headers.get("Retry-After")
                     try:
@@ -318,7 +333,7 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
                     continue
                 if response.status_code >= 400:
                     continue
-                ctype = response.headers.get("content-type", "").split(";")[0].lower()
+                ctype = result["last_content_type"] or ""
                 if ctype not in {"text/html", "application/xhtml+xml"}:
                     continue
                 final_url = str(response.url)
@@ -354,6 +369,10 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
                     queued.add(href)
             result["headings"] = headings[:20]
             result["text"] = " ".join(text_parts)[:50_000]
+            if result["pages"] == 0 and not result.get("error"):
+                result["failure_reason"] = (
+                    "robots_or_access_restricted" if result["blocked"] else "no_usable_html_pages"
+                )
             return result
     except (httpx.HTTPError, CrawlError, OSError, ValueError) as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"[:500]
