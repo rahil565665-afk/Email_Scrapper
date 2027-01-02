@@ -87,18 +87,28 @@ def _get_limited(client,url,limit):
                                content=content,text=content.decode(encoding,errors="replace"),encoding=encoding)
 
 def _sitemap_urls(client,root,base,robots):
-    # Read the conventional sitemap.xml, cap its size, and only queue same-domain,
-    # robots-allowed URLs. Sitemap indexes are supported one level deep.
+    # Sitemaps are a fallback, not a prerequisite for checking the homepage and
+    # common contact pages. Keep this optional discovery bounded in time and size.
     pending=[urljoin(root,"/sitemap.xml")]
     found=[]
     seen=set()
-    while pending and len(found)<100:
+    documents_read=0
+    while (
+        pending
+        and len(found)<settings.crawl_sitemap_max_urls
+        and documents_read<settings.crawl_sitemap_max_documents
+    ):
         sitemap=pending.pop(0)
         if sitemap in seen or not _same_site(sitemap,base) or not robots.can_fetch(settings.crawl_user_agent,sitemap):
             continue
         seen.add(sitemap)
+        documents_read += 1
         try:
-            with client.stream("GET",sitemap) as response:
+            with client.stream(
+                "GET",
+                sitemap,
+                timeout=settings.crawl_sitemap_timeout_seconds,
+            ) as response:
                 if response.status_code==429:
                     retry=response.headers.get("Retry-After")
                     try: retry=float(retry)
@@ -125,7 +135,7 @@ def _sitemap_urls(client,root,base,robots):
                 if candidate not in seen and len(pending)<10: pending.append(candidate)
             elif robots.can_fetch(settings.crawl_user_agent,candidate):
                 found.append(candidate)
-                if len(found)>=100: break
+                if len(found)>=settings.crawl_sitemap_max_urls: break
     return list(dict.fromkeys(found))
 
 
@@ -300,14 +310,36 @@ def _refresh_email_validation_if_needed(email) -> bool:
     return True
 
 
+def _email_candidate_priority(item):
+    """Keep contact mailboxes ahead of departmental and individual addresses."""
+    categories = {
+        "general_business": 0,
+        "client_intake": 1,
+        "unclassified": 2,
+        "departmental": 3,
+        "named_professional": 4,
+    }
+    methods = {"mailto": 0, "cloudflare_obfuscation": 1, "json_ld": 2}
+    return (
+        categories.get(item.email_category, 5),
+        -item.confidence_score,
+        methods.get(item.extraction_method, 3),
+        item.normalized_email,
+    )
+
+
 def crawl_verified_domain(db,domain):
+    started_at = time.monotonic()
     if domain.verification_status!="verified": raise CrawlError("Refusing to crawl an unverified domain",False,"", "unverified_domain")
     root=domain.website_url
     base=domain.registrable_domain
     headers={"User-Agent":settings.crawl_user_agent,"Accept":"text/html,application/xhtml+xml"}
     timeout=httpx.Timeout(settings.crawl_timeout_seconds)
+    robots_seconds = sitemap_seconds = fetch_seconds = validation_seconds = 0.0
     with httpx.Client(headers=headers,timeout=timeout,follow_redirects=True,max_redirects=settings.crawl_max_redirects,trust_env=False,event_hooks={"request":[_request_target_guard(base)]}) as client:
+        robots_started = time.monotonic()
         robots=_robots(client,root)
+        robots_seconds = time.monotonic() - robots_started
         start=_clean_url(root)
         if not start or not robots.can_fetch(settings.crawl_user_agent, start):
             reason = "invalid_start_url" if not start else "site_root_disallowed_by_robots"
@@ -331,13 +363,10 @@ def crawl_verified_domain(db,domain):
         existing=db.scalars(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc())).all()
         if not existing:
             db.add(CrawlUrl(domain_id=domain.id,url=start,depth=0,priority=100,status="queued")); db.commit()
-        # Some firms keep contact pages out of visible navigation or build the
-        # menu with client-side scripts. Seed a short, same-domain list of common
-        # contact/team paths in addition to sitemap and discovered internal links.
-        seed_urls = [
-            (url, 110) for url in _common_contact_urls(root, base, robots)
-        ]
-        seed_urls.extend((url, 70) for url in _sitemap_urls(client, root, base, robots))
+        # Check high-signal contact paths first. Sitemaps can be slow or contain
+        # hundreds of URLs, so they are added only after the quick first-page pass
+        # has not produced a fully validated address.
+        seed_urls = [(url, 110) for url in _common_contact_urls(root, base, robots)]
         for seed_url, priority in seed_urls:
             stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
                 domain_id=domain.id,url=seed_url,depth=1,priority=priority,status="queued")
@@ -345,18 +374,38 @@ def crawl_verified_domain(db,domain):
         db.commit()
         pages=0
         visited=set()
+        sitemap_seeded=False
+        found_verified_email=False
         while pages<settings.crawl_max_pages:
             row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc()).limit(1))
-            if not row: break
+            if not row:
+                if not sitemap_seeded and not found_verified_email and pages >= settings.crawl_fast_page_limit:
+                    sitemap_seeded=True
+                    sitemap_started=time.monotonic()
+                    sitemap_urls=_sitemap_urls(client,root,base,robots)
+                    sitemap_seconds += time.monotonic()-sitemap_started
+                    for sitemap_url in sitemap_urls:
+                        stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
+                            domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
+                        db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
+                    db.commit()
+                    row=db.scalar(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc(),CrawlUrl.depth.asc()).limit(1))
+                if not row:
+                    break
             url=row.url
             if url in visited:
                 row.status="skipped"; db.commit(); continue
             visited.add(url)
             if not _same_site(url,base) or not robots.can_fetch(settings.crawl_user_agent,url):
                 row.status="blocked"; db.commit(); continue
-            time.sleep(settings.crawl_request_delay_seconds)
+            # Do not sleep before the first page request; preserve the full
+            # configured politeness delay between subsequent page requests.
+            if pages:
+                time.sleep(settings.crawl_request_delay_seconds)
+            fetch_started=time.monotonic()
             try:
                 response=_get_limited(client,url,settings.crawl_max_response_bytes)
+                fetch_seconds += time.monotonic()-fetch_started
             except httpx.TooManyRedirects as exc:
                 row.status="failed"; row.last_error="Too many redirects"; db.commit(); continue
             except httpx.HTTPError as exc:
@@ -406,7 +455,8 @@ def crawl_verified_domain(db,domain):
                 db.add(page); db.flush()
             else:
                 page.http_status=response.status_code; page.content_type=ctype; page.crawl_timestamp=utcnow()
-            for item in extract_emails(page_document,final_url):
+            candidates=sorted(extract_emails(page_document,final_url),key=_email_candidate_priority)
+            for item in candidates:
                 # Never create a result from an address that has not passed
                 # syntax validation and a positive, explicit MX lookup.
                 if db.scalar(
@@ -417,7 +467,9 @@ def crawl_verified_domain(db,domain):
                     continue
                 email=db.scalar(select(Email).where(Email.normalized_email==item.normalized_email))
                 if email is None:
+                    validation_started=time.monotonic()
                     status=validate_business_email(item.normalized_email)
+                    validation_seconds += time.monotonic()-validation_started
                     if (
                         status.syntax_status != "valid"
                         or status.dns_status != "resolved"
@@ -427,7 +479,9 @@ def crawl_verified_domain(db,domain):
                     email=Email(normalized_email=item.normalized_email,syntax_status=status.syntax_status,
                                 dns_status=status.dns_status,mx_status=status.mx_status); db.add(email); db.flush()
                 else:
+                    validation_started=time.monotonic()
                     _refresh_email_validation_if_needed(email)
+                    validation_seconds += time.monotonic()-validation_started
                     if (
                         email.syntax_status != "valid"
                         or email.dns_status != "resolved"
@@ -442,8 +496,35 @@ def crawl_verified_domain(db,domain):
                         source_url=final_url,original_representation=item.original_representation[:500],
                         extraction_method=item.extraction_method,context_snippet=item.context_snippet[:1000],
                         confidence_score=item.confidence_score,email_category=item.email_category))
+                found_verified_email=True
+                break
             row.status="completed"; row.last_error=None
             pages+=1
+            if found_verified_email:
+                # One qualifying address is the requested output for this site.
+                # Do not keep crawling alternative pages or schedule continuations.
+                pending_rows=db.scalars(select(CrawlUrl).where(
+                    CrawlUrl.domain_id==domain.id,
+                    CrawlUrl.status=="queued",
+                )).all()
+                for pending_row in pending_rows:
+                    pending_row.status="skipped"
+                    pending_row.last_error="One MX-verified contact was found for this website"
+                db.commit()
+                break
+            if (
+                not sitemap_seeded
+                and pages >= settings.crawl_fast_page_limit
+                and pages < settings.crawl_max_pages
+            ):
+                sitemap_seeded=True
+                sitemap_started=time.monotonic()
+                sitemap_urls=_sitemap_urls(client,root,base,robots)
+                sitemap_seconds += time.monotonic()-sitemap_started
+                for sitemap_url in sitemap_urls:
+                    stmt=(pg_insert(CrawlUrl) if db.get_bind().dialect.name=="postgresql" else sqlite_insert(CrawlUrl)).values(
+                        domain_id=domain.id,url=sitemap_url,depth=1,priority=70,status="queued")
+                    db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
             next_urls=[]
             if page_soup is not None and row.depth<settings.crawl_max_depth:
                 for a in page_soup.select("a[href]"):
@@ -458,8 +539,6 @@ def crawl_verified_domain(db,domain):
                 db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
             db.commit()
         domain.last_crawled_at=utcnow(); db.commit()
-        # The public result is one qualifying contact per website, regardless
-        # of how many alternative addresses were observed across its pages.
         has_verified_contact = db.scalar(
             select(EmailObservation.id)
             .join(Email, Email.id == EmailObservation.email_id)
@@ -472,4 +551,13 @@ def crawl_verified_domain(db,domain):
             )
             .limit(1)
         ) is not None
-        return {"pages": pages, "emails": int(has_verified_contact)}
+        return {
+            "pages": pages,
+            "emails": int(has_verified_contact),
+            "duration_seconds": round(time.monotonic()-started_at, 3),
+            "robots_seconds": round(robots_seconds, 3),
+            "sitemap_seconds": round(sitemap_seconds, 3),
+            "page_fetch_seconds": round(fetch_seconds, 3),
+            "email_validation_seconds": round(validation_seconds, 3),
+            "stopped_after_verified_email": found_verified_email,
+        }
