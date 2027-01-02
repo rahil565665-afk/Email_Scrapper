@@ -31,7 +31,7 @@ The README is the operator quick-start. The following documents provide the deep
 - Robots-aware, rate-limited, resumable crawling of verified domains only.
 - Extraction from `mailto`, visible text, JSON-LD, common obfuscations, Cloudflare email protection, contact metadata attributes, source markup, and bounded public PDF text.
 - Automatic second-stage content verification of previously skipped OSM website candidates, with page-level identity and location checks before crawling.
-- Syntax, DNS and MX assessment; no SMTP mailbox probing.
+- Strict syntax/DNS/explicit-MX filtering; at most one preferred, source-backed contact email per website; no SMTP mailbox probing.
 - Dashboard, audit/error views, suppression list, firm deletion, and streaming CSV export.
 - SSRF guardrails for crawl requests and redirect hops, including blocking internal/non-public IP targets.
 
