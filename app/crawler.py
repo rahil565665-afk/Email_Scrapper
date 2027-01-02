@@ -176,8 +176,8 @@ def _common_contact_urls(root, base, robots):
     paths = (
         "/contact",
         "/contact-us",
+        "/attorneys",
         "/about-us",
-        "/our-attorneys",
     )
     urls = []
     for path in paths:

@@ -290,7 +290,7 @@ def test_single_page_blocks_and_oversize_do_not_abort_remaining_site_crawl(db_se
 
     result = crawler.crawl_verified_domain(db_session, domain)
 
-    assert result["pages"] == 1
+    assert result["pages"] == 2
     assert db_session.get(CrawlUrl, rows[0].id).status == "blocked"
     assert db_session.get(CrawlUrl, rows[1].id).status == "skipped"
     assert db_session.get(CrawlUrl, rows[2].id).status == "completed"
