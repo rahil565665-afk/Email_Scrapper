@@ -209,3 +209,88 @@ def test_candidate_probe_marks_http_429_as_retryable(monkeypatch):
     assert result["pages"] == 0
     assert result["retryable"] is True
     assert result["error_category"] == "http_429"
+
+
+
+def test_single_page_blocks_and_oversize_do_not_abort_remaining_site_crawl(db_session, monkeypatch):
+    from types import SimpleNamespace
+    from app import crawler
+    from app.models import CrawlUrl, Domain, Firm
+
+    firm = Firm(
+        name="Page Recovery Law Firm",
+        normalized_name="page recovery law firm",
+        identity_key="test:page-recovery-crawl",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="pagerecovery.example",
+        registrable_domain="pagerecovery.example",
+        website_url="https://pagerecovery.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    rows = [
+        CrawlUrl(
+            domain_id=domain.id,
+            url=f"https://pagerecovery.example/{path}",
+            depth=1,
+            priority=priority,
+            status="queued",
+        )
+        for path, priority in (("blocked", 100), ("oversized", 90), ("contact", 80))
+    ]
+    db_session.add_all(rows)
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    def fake_get(_client, url, _limit):
+        if url.endswith("/blocked"):
+            return SimpleNamespace(
+                status_code=403,
+                url=url,
+                headers={"content-type": "text/html"},
+                content=b"",
+                text="",
+            )
+        if url.endswith("/oversized"):
+            raise crawler.CrawlError("Response exceeded configured limit", False, category="response_too_large")
+        return SimpleNamespace(
+            status_code=200,
+            url=url,
+            headers={"content-type": "text/html"},
+            content=b"<html><body>Contact</body></html>",
+            text="<html><body>Contact</body></html>",
+        )
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda _client, _root: AllowRobots())
+    monkeypatch.setattr(crawler, "_common_contact_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler, "_sitemap_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler, "_get_limited", fake_get)
+    monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(crawler, "extract_emails", lambda *_args: [])
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert result["pages"] == 1
+    assert db_session.get(CrawlUrl, rows[0].id).status == "blocked"
+    assert db_session.get(CrawlUrl, rows[1].id).status == "skipped"
+    assert db_session.get(CrawlUrl, rows[2].id).status == "completed"
