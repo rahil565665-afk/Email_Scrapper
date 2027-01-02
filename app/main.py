@@ -504,9 +504,8 @@ def export_csv(state:str|None=None):
             if state:
                 stmt = stmt.where(Firm.state == state.upper())
             stmt = stmt.order_by(Firm.name, Email.normalized_email)
-            for email, observation, firm, domain in db.execute(
-                stmt.execution_options(stream_results=True).yield_per(1000)
-            ):
+            result = db.execute(stmt.execution_options(stream_results=True))
+            for email, observation, firm, domain in result.yield_per(1000):
                 yield [
                     firm.name, email.normalized_email, domain.website_url,
                     domain.registrable_domain, firm.city, firm.state, firm.phone,
