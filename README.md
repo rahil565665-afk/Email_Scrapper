@@ -2,7 +2,7 @@
 
 A self-hostable pipeline for importing US law-firm records, discovering official websites, responsibly crawling verified websites, extracting publicly published professional business email addresses, checking syntax/DNS/MX, and exporting source-backed results.
 
-The supported full-processing deployment is **Docker Compose on a local computer or Linux VPS**. It runs the API/dashboard, PostgreSQL, shared persistent import storage, and long-running crawler workers together. Vercel can build the dashboard/API function, but it is not the full processing deployment: serverless functions do not share the Docker import volume or run the continuous worker.
+The supported full-processing deployment is **Docker Compose on a local computer or Linux VPS**. It runs the API/dashboard, PostgreSQL, shared persistent import storage, and long-running crawler workers together. Standard Vercel serverless functions and AWS Amplify hosting alone do not replace the continuous worker; Vercel Daemons (beta) are a separate container-worker option with plan-specific quotas and no local persistent storage. Any cloud deployment must provide a durable PostgreSQL database and shared persistent import storage for API/worker services.
 
 Designed to process 100,000+ firm records with streaming imports, indexed PostgreSQL lookups, bounded batches, durable jobs, lease recovery, and horizontally scalable workers. This is a capacity target, not a promise of 100,000 discovered emails. Actual results depend on source coverage, website availability, and published contact information.
 

@@ -282,3 +282,50 @@ def test_common_crawl_enrichment_runs_only_after_no_verified_email(db_session, m
 
     assert result["common_crawl_urls_seeded"] == 2
     assert calls == ["common_crawl"]
+
+
+def test_page_request_budget_skips_common_crawl_and_continuation(db_session, monkeypatch):
+    firm = _firm(db_session)
+    domain = Domain(
+        firm_id=firm.id,
+        domain="budgetedfirm.example",
+        registrable_domain="budgetedfirm.example",
+        website_url="https://budgetedfirm.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    db_session.add(
+        CrawlUrl(
+            domain_id=domain.id,
+            url="https://budgetedfirm.example/extra-contact",
+            depth=1,
+            priority=10,
+            status="queued",
+        )
+    )
+    db_session.commit()
+
+    common_crawl_calls = []
+    monkeypatch.setattr(
+        worker,
+        "crawl_verified_domain",
+        lambda *_args: {"pages": 8, "emails": 0, "page_request_budget_reached": True},
+    )
+    monkeypatch.setattr(
+        worker,
+        "seed_common_crawl_urls",
+        lambda *_args: common_crawl_calls.append(True) or 0,
+    )
+
+    result = worker.process_job(
+        db_session,
+        SimpleNamespace(job_type="crawl", domain_id=domain.id, id=22333),
+    )
+
+    assert result["page_request_budget_reached"] is True
+    assert result["common_crawl_skipped_after_page_budget"] is True
+    assert result["continuation_queued"] is False
+    assert common_crawl_calls == []
+    assert db_session.query(CrawlJob).filter_by(domain_id=domain.id).count() == 0
