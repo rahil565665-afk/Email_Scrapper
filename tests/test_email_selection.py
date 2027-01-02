@@ -404,3 +404,30 @@ def test_sitemap_is_deferred_until_fast_pages_do_not_find_an_email(db_session, m
     assert db_session.query(CrawlUrl).filter_by(
         domain_id=domain.id, status="queued"
     ).count() == 0
+
+
+def test_existing_verified_site_contact_skips_all_network_requests(db_session, monkeypatch):
+    from app import crawler
+
+    firm, domain, page = _site(db_session, "Existing Contact Law", "existing-contact.example")
+    _observation(
+        db_session,
+        firm,
+        domain,
+        page,
+        "info@existing-contact.example",
+        "general_business",
+    )
+    db_session.commit()
+
+    def unexpected_network_call(*_args, **_kwargs):
+        raise AssertionError("A site with a verified contact must not be crawled again")
+
+    monkeypatch.setattr(crawler.httpx, "Client", unexpected_network_call)
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert result["pages"] == 0
+    assert result["emails"] == 1
+    assert result["already_had_verified_email"] is True
+    assert result["duration_seconds"] < 1.0
