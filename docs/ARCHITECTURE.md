@@ -213,4 +213,7 @@ Configuration is defined in `app/config.py` and illustrated in `.env.example`.
 - Compose overrides `IMPORT_STORAGE_SHARED=true` for API and worker because both mount the same volume. The example file's default false is intentional outside that shared-volume Compose deployment.
 - NYS Socrata does not require a paid API key; `NYS_SODA_APP_TOKEN` is optional.
 - The NYS PBF URL is configurable through `NYS_OSM_PBF_URL`.
+- `CRAWL_FAST_PAGE_LIMIT=4` starts sitemap fallback after four unsuccessful high-signal pages.
+- `CRAWL_SITEMAP_TIMEOUT_SECONDS=4`, `CRAWL_SITEMAP_MAX_DOCUMENTS=2`, and `CRAWL_SITEMAP_MAX_URLS=50` bound optional sitemap expansion; these limits do not reduce the normal page/depth limits.
 - Generic Overpass, configured search API, and Common Crawl settings are optional; the full NYS workflow does not require paid search credentials.
+- Multiple Compose worker replicas can process different domains in parallel. The PostgreSQL claim/active-domain rules serialize crawls per domain and `CRAWL_GLOBAL_CONCURRENCY` is a global ceiling. Increase workers gradually and measure host resources; do not speed up by removing robots, domain guards, or request delays.
