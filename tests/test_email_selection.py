@@ -209,3 +209,198 @@ def test_crawler_persists_only_mx_verified_addresses_and_reports_one_per_site(db
     rows = db_session.execute(_email_observation_statement()).all()
     assert len(rows) == 1
     assert rows[0][0].normalized_email == "info@crawllaw.example"
+
+
+
+def test_crawler_stops_after_first_mx_verified_contact_without_sitemap_or_extra_dns(
+    db_session, monkeypatch
+):
+    from app import crawler
+    from app.extraction import ExtractedEmail
+    from app.models import CrawlUrl, Domain, Email, EmailObservation, Firm
+
+    firm = Firm(
+        name="Fast Contact Law",
+        normalized_name="fast contact law",
+        identity_key="test:fast-contact-law",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="fastcontactlaw.example",
+        registrable_domain="fastcontactlaw.example",
+        website_url="https://fastcontactlaw.example/",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda *_args: AllowRobots())
+    monkeypatch.setattr(
+        crawler,
+        "_common_contact_urls",
+        lambda *_args: [
+            "https://fastcontactlaw.example/contact",
+            "https://fastcontactlaw.example/attorneys",
+        ],
+    )
+    sitemap_calls = []
+    monkeypatch.setattr(
+        crawler,
+        "_sitemap_urls",
+        lambda *_args: sitemap_calls.append(True) or [],
+    )
+    fetched = []
+    monkeypatch.setattr(
+        crawler,
+        "_get_limited",
+        lambda _client, url, _limit: (
+            fetched.append(url)
+            or SimpleNamespace(
+                status_code=200,
+                url=url,
+                headers={"content-type": "text/html"},
+                content=b"<html><body>Contact</body></html>",
+                text="<html><body>Contact</body></html>",
+            )
+        ),
+    )
+    monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(crawler.settings, "crawl_fast_page_limit", 1)
+    monkeypatch.setattr(
+        crawler,
+        "extract_emails",
+        lambda *_args: [
+            ExtractedEmail(
+                "jane.doe@fastcontactlaw.example",
+                "jane.doe@fastcontactlaw.example",
+                "mailto",
+                "Attorney",
+                1.0,
+                "named_professional",
+            ),
+            ExtractedEmail(
+                "info@fastcontactlaw.example",
+                "info@fastcontactlaw.example",
+                "mailto",
+                "Contact",
+                1.0,
+                "general_business",
+            ),
+        ],
+    )
+    validations = []
+
+    def validate(address):
+        validations.append(address)
+        return SimpleNamespace(syntax_status="valid", dns_status="resolved", mx_status="mx_found")
+
+    monkeypatch.setattr(crawler, "validate_business_email", validate)
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert result["pages"] == 1
+    assert result["emails"] == 1
+    assert result["stopped_after_verified_email"] is True
+    assert fetched == ["https://fastcontactlaw.example/contact"]
+    assert sitemap_calls == []
+    assert validations == ["info@fastcontactlaw.example"]
+    assert db_session.query(Email).count() == 1
+    assert db_session.query(EmailObservation).count() == 1
+    remaining = db_session.query(CrawlUrl).filter_by(domain_id=domain.id).all()
+    assert all(row.status in {"completed", "skipped"} for row in remaining)
+
+
+def test_sitemap_is_deferred_until_fast_pages_do_not_find_an_email(db_session, monkeypatch):
+    from app import crawler
+    from app.models import CrawlUrl, Domain, Firm
+
+    firm = Firm(
+        name="Sitemap Fallback Law",
+        normalized_name="sitemap fallback law",
+        identity_key="test:sitemap-fallback-law",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="sitemapfallback.example",
+        registrable_domain="sitemapfallback.example",
+        website_url="https://sitemapfallback.example/",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda *_args: AllowRobots())
+    monkeypatch.setattr(crawler, "_common_contact_urls", lambda *_args: [])
+    sitemap_calls = []
+    monkeypatch.setattr(
+        crawler,
+        "_sitemap_urls",
+        lambda *_args: sitemap_calls.append(True)
+        or ["https://sitemapfallback.example/contact"],
+    )
+    fetched = []
+    monkeypatch.setattr(
+        crawler,
+        "_get_limited",
+        lambda _client, url, _limit: (
+            fetched.append(url)
+            or SimpleNamespace(
+                status_code=200,
+                url=url,
+                headers={"content-type": "text/html"},
+                content=b"<html><body>No public email here</body></html>",
+                text="<html><body>No public email here</body></html>",
+            )
+        ),
+    )
+    monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(crawler.settings, "crawl_fast_page_limit", 1)
+    monkeypatch.setattr(crawler, "extract_emails", lambda *_args: [])
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert result["emails"] == 0
+    assert sitemap_calls == [True]
+    assert fetched == [
+        "https://sitemapfallback.example/",
+        "https://sitemapfallback.example/contact",
+    ]
+    assert db_session.query(CrawlUrl).filter_by(
+        domain_id=domain.id, status="queued"
+    ).count() == 0
