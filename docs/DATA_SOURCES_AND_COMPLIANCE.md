@@ -62,7 +62,7 @@ Validation is limited to:
 - DNS resolution;
 - MX/Null MX status.
 
-There is no SMTP mailbox probing. A positive MX check means the domain advertises mail routing; it does not confirm that a particular mailbox exists, accepts mail, or will deliver a message.
+There is no SMTP mailbox probing. The public results view and CSV select at most one address per registrable website, and only when syntax is valid, DNS resolves, and an explicit MX record exists. General business contacts are preferred over client-intake, departmental, and named-professional addresses. A positive MX check means the domain advertises mail routing; it does not confirm that a particular mailbox exists, accepts mail, or will deliver a message. This is domain-level verification, not mailbox-level verification.
 
 An email address may be shared by more than one firm. Preserve the source evidence for each firm association. Suppressed addresses must be excluded from the export.
 
