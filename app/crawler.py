@@ -225,6 +225,22 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
                     time.sleep(settings.crawl_request_delay_seconds)
                 response = _get_limited(client, target, settings.crawl_max_response_bytes)
                 visited.add(target)
+                if response.status_code == 429:
+                    retry = response.headers.get("Retry-After")
+                    try:
+                        retry = float(retry)
+                    except (TypeError, ValueError):
+                        retry = 60
+                    raise CrawlError("Candidate website returned HTTP 429", True, retry, "http_429")
+                if response.status_code >= 500:
+                    raise CrawlError(
+                        f"Candidate website server error HTTP {response.status_code}",
+                        True,
+                        category="http_5xx",
+                    )
+                if response.status_code in (401, 403):
+                    result["blocked"] = True
+                    continue
                 if response.status_code >= 400:
                     continue
                 ctype = response.headers.get("content-type", "").split(";")[0].lower()
@@ -263,6 +279,8 @@ def inspect_candidate_website(url: str, max_pages: int = 3) -> dict:
             return result
     except (httpx.HTTPError, CrawlError, OSError, ValueError) as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"[:500]
+        result["error_category"] = getattr(exc, "category", type(exc).__name__.lower())
+        result["retryable"] = bool(getattr(exc, "retryable", isinstance(exc, (httpx.HTTPError, OSError))))
         return result
 
 
@@ -275,8 +293,25 @@ def crawl_verified_domain(db,domain):
     with httpx.Client(headers=headers,timeout=timeout,follow_redirects=True,max_redirects=settings.crawl_max_redirects,trust_env=False,event_hooks={"request":[_request_target_guard(base)]}) as client:
         robots=_robots(client,root)
         start=_clean_url(root)
-        if not start or not robots.can_fetch(settings.crawl_user_agent,start):
-            domain.last_crawled_at=utcnow(); db.commit(); return {"pages":0,"emails":0,"blocked":True}
+        if not start or not robots.can_fetch(settings.crawl_user_agent, start):
+            reason = "invalid_start_url" if not start else "site_root_disallowed_by_robots"
+            queued_rows = db.scalars(
+                select(CrawlUrl).where(
+                    CrawlUrl.domain_id == domain.id,
+                    CrawlUrl.status == "queued",
+                )
+            ).all()
+            for queued_row in queued_rows:
+                queued_row.status = "blocked"
+                queued_row.last_error = reason
+            domain.last_crawled_at = utcnow()
+            db.commit()
+            return {
+                "pages": 0,
+                "emails": 0,
+                "blocked": True,
+                "blocked_urls": len(queued_rows),
+            }
         existing=db.scalars(select(CrawlUrl).where(CrawlUrl.domain_id==domain.id,CrawlUrl.status=="queued").order_by(CrawlUrl.priority.desc())).all()
         if not existing:
             db.add(CrawlUrl(domain_id=domain.id,url=start,depth=0,priority=100,status="queued")); db.commit()
