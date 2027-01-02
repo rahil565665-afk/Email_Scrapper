@@ -90,7 +90,10 @@ def test_crawl_job_queues_continuation_when_more_urls_remain(db_session, monkeyp
     continuation = db_session.query(CrawlJob).filter_by(
         dedupe_key=f"crawl:{domain.id}:continuation:{job.id}"
     ).one()
-    assert result == {"pages": 8, "emails": 0, "continuation_queued": True}
+    assert result["pages"] == 8
+    assert result["emails"] == 0
+    assert result["continuation_queued"] is True
+    assert result["common_crawl_urls_seeded"] == 0
     assert continuation.status == "queued"
     assert continuation.domain_id == domain.id
     assert continuation.firm_id == firm.id
@@ -115,7 +118,10 @@ def test_crawl_job_does_not_queue_continuation_when_no_urls_remain(db_session, m
     job = SimpleNamespace(job_type="crawl", domain_id=domain.id, id=12346)
     result = worker.process_job(db_session, job)
 
-    assert result == {"pages": 3, "emails": 1, "continuation_queued": False}
+    assert result["pages"] == 3
+    assert result["emails"] == 1
+    assert result["continuation_queued"] is False
+    assert result["common_crawl_skipped_after_email"] is True
     assert db_session.query(CrawlJob).filter_by(domain_id=domain.id).count() == 0
 
 
