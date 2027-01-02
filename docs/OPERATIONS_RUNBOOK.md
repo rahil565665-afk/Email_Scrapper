@@ -51,7 +51,7 @@ No paid API credential is required for the core NYS/Socrata + Geofabrik OSM work
 
 ## 4. Monitor the pipeline
 
-The crawler visits at most `CRAWL_MAX_PAGES` pages per job (default 8). When allowed same-domain URLs remain queued at the end of a batch, the worker automatically queues a continuation job. The worker should therefore keep processing the site's eligible sitemap/internal pages in bounded batches until the URL queue is exhausted. Public PDF pages found through a sitemap or internal link are eligible for bounded text extraction, up to `CRAWL_PDF_MAX_PAGES` (default 25).
+The crawler visits at most `CRAWL_MAX_PAGES` pages per job (default 20). When allowed same-domain URLs remain queued at the end of a batch, the worker automatically queues a continuation job. The worker should therefore keep processing the site's eligible sitemap/internal pages in bounded batches until the URL queue is exhausted. Public PDF pages found through a sitemap or internal link are eligible for bounded text extraction, up to `CRAWL_PDF_MAX_PAGES` (default 25).
 
 Follow current worker logs:
 
@@ -83,7 +83,7 @@ The NYS OSM enrichment completion log includes counters such as:
 Interpret the stages separately:
 - Firms imported but zero domains: enrichment has not completed, no candidate office websites were found, or matching did not accept any domain.
 - Domains accepted but zero emails: crawl jobs still need to run, sites may be inaccessible, or pages may not publish an email.
-- Auto-skipped candidates: these did not meet the initial matching rules. A separate worker job now revisits saved OSM candidates, inspects up to three robots-allowed homepage/contact pages, and promotes a candidate only when page identity and location evidence support the association. Candidates that remain ambiguous or inaccessible stay skipped; no manual approval is required.
+- Auto-skipped candidates: these did not meet the initial matching rules. A separate worker job pages through all saved OSM candidates in bounded batches, inspects up to three robots-allowed homepage/contact pages, and promotes a candidate only when page identity and location evidence support the association. Transient timeouts, DNS failures, HTTP 429, and server errors are retried in delayed follow-up passes (up to three inspections); permanent blocks and inconclusive identity matches remain skipped. No manual approval is required.
 - Emails found: inspect source-page evidence and validation status before exporting.
 
 An OSM `email` tag is included in enrichment diagnostics; it is still not stored as an email result. Website crawling extracts from mailto links, JSON-LD, visible text, Cloudflare-protected addresses, selected contact/accessibility attributes, source markup, common textual obfuscations, and bounded public PDF text. No extractor can guarantee an address where a site does not publish one, blocks access, or only renders the contact value dynamically in the browser.
