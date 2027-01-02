@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.config import settings
-from app.db import get_db
+from app.db import SessionLocal, get_db
 from app.ingestion import create_import, enqueue
 from app.nys_data import (
     NYS_DATASET_LANDING_URL,
@@ -487,23 +487,51 @@ def _csv_safe_cell(value):
 
 
 @app.get("/api/export.csv",dependencies=[Depends(require_admin)])
-def export_csv(state:str|None=None,db:Session=Depends(get_db)):
+def export_csv(state:str|None=None):
     def rows():
-        yield ["firm_name","email","website","domain","city","state","phone","email_category","syntax_status","mx_status","source_url","extraction_date","confidence_score"]
-        stmt=_email_observation_statement()
-        stmt=stmt.where(~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)))
-        if state: stmt=stmt.where(Firm.state==state.upper())
-        stmt=stmt.order_by(Firm.name,Email.normalized_email)
-        for e,o,f,d in db.execute(stmt.execution_options(stream_results=True).yield_per(1000)):
-            yield [f.name,e.normalized_email,d.website_url,d.registrable_domain,f.city,f.state,f.phone,o.email_category,e.syntax_status,e.mx_status,o.source_url,o.first_seen.isoformat(),o.confidence_score]
+        # FastAPI 0.115 closes request-scoped yield dependencies before a
+        # StreamingResponse body is consumed. Own this session inside the
+        # generator so the export remains valid for the full download.
+        db = SessionLocal()
+        try:
+            yield [
+                "firm_name", "email", "website", "domain", "city", "state", "phone",
+                "email_category", "syntax_status", "mx_status", "source_url",
+                "extraction_date", "confidence_score",
+            ]
+            stmt = _email_observation_statement()
+            stmt = stmt.where(~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)))
+            if state:
+                stmt = stmt.where(Firm.state == state.upper())
+            stmt = stmt.order_by(Firm.name, Email.normalized_email)
+            for email, observation, firm, domain in db.execute(
+                stmt.execution_options(stream_results=True).yield_per(1000)
+            ):
+                yield [
+                    firm.name, email.normalized_email, domain.website_url,
+                    domain.registrable_domain, firm.city, firm.state, firm.phone,
+                    observation.email_category, email.syntax_status, email.mx_status,
+                    observation.source_url, observation.first_seen.isoformat(),
+                    observation.confidence_score,
+                ]
+        finally:
+            db.close()
+
     def stream():
-        buf=io.StringIO(); writer=csv.writer(buf)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
         for row in rows():
             writer.writerow([_csv_safe_cell(value) for value in row])
             yield buf.getvalue()
             buf.seek(0)
             buf.truncate(0)
-    return StreamingResponse(stream(),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=law_firm_emails.csv"})
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=law_firm_emails.csv"},
+    )
+
 
 @app.post("/api/suppressions",dependencies=[Depends(require_admin)])
 def suppress(payload:SuppressionRequest,db:Session=Depends(get_db)):
