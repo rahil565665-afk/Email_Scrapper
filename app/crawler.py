@@ -516,7 +516,7 @@ def crawl_verified_domain(db,domain):
             )
         ).all()
         for queued_row in queued_rows:
-            queued_row.priority = _crawl_link_priority(queued_row.url) or 50
+            queued_row.priority = 260 if queued_row.url == start else (_crawl_link_priority(queued_row.url) or 50)
         db.commit()
         pages=0
         page_requests=0
