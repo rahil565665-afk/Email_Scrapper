@@ -373,6 +373,7 @@ def crawl_verified_domain(db,domain):
             db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
         db.commit()
         pages=0
+        page_requests=0
         visited=set()
         sitemap_seeded=False
         found_verified_email=False
@@ -400,8 +401,9 @@ def crawl_verified_domain(db,domain):
                 row.status="blocked"; db.commit(); continue
             # Do not sleep before the first page request; preserve the full
             # configured politeness delay between subsequent page requests.
-            if pages:
+            if page_requests:
                 time.sleep(settings.crawl_request_delay_seconds)
+            page_requests += 1
             fetch_started=time.monotonic()
             try:
                 response=_get_limited(client,url,settings.crawl_max_response_bytes)
