@@ -74,14 +74,33 @@ docker compose logs --since=30m worker | Select-String "Completed job"
 
 ### Increase throughput across different websites
 
-One worker processes one job at a time. After the stack is stable and resource usage is acceptable, add a second worker:
+Each worker process handles one job at a time. Multiple worker replicas are already supported by Docker Compose; no separate crawler service or second database is required. Start with four workers on a machine with adequate memory and CPU:
 
 ```powershell
-docker compose up -d --scale worker=2
+docker compose up -d --scale worker=4 worker
 docker compose ps
+docker stats --no-stream
 ```
 
-The database queue permits different websites to run in parallel, while only one active crawl per registrable website is allowed—even when multiple firm records point to that same site. This improves total list throughput; it does not send parallel requests to the same firm's site. Add workers gradually and watch CPU, RAM, database connections, and network use.
+The `CRAWL_GLOBAL_CONCURRENCY` setting is the database-enforced ceiling for simultaneously running crawl jobs (default 10). Four workers can run up to four crawl jobs concurrently; raising the ceiling above the worker count does not create more workers. The PostgreSQL queue permits different websites to run in parallel, while only one active crawl per registrable website is allowed—even when multiple firm records point to that same site. This improves total list throughput; it does not send parallel requests to the same firm's site.
+
+On a local laptop, keep four workers initially and check Task Manager or `docker stats --no-stream` for CPU and memory pressure. Increase to six only if the machine remains responsive, memory is not near its limit, and containers are not restarting. The current global ceiling of 10 supports that setting. Reduce the replica count if Docker Desktop becomes sluggish or the database/worker containers restart.
+
+To return to two workers:
+
+```powershell
+docker compose up -d --scale worker=2 worker
+```
+
+A target of 3,000 new verified website contacts per day means averaging 125 per hour. Worker count alone cannot guarantee that: the result depends on how many verified firm websites are available, the fraction that publicly publish an extractable email, network latency, and site restrictions. Measure the actual yield after scaling rather than treating crawled websites as discovered emails.
+
+Check the number of distinct registrable websites that received a newly observed MX-qualified address in the last 24 hours:
+
+```powershell
+docker compose exec -T db psql -U scraper -d scraper -c "SELECT COUNT(DISTINCT d.registrable_domain) AS websites_with_new_verified_email FROM email_observations eo JOIN emails e ON e.id=eo.email_id JOIN domains d ON d.id=eo.domain_id WHERE eo.first_seen >= NOW() - INTERVAL '24 hours' AND e.syntax_status='valid' AND e.dns_status='resolved' AND e.mx_status='mx_found';"
+```
+
+Compare that figure with completed crawl jobs over the same period to understand the actual email yield. A page crawl that finds no public address is still a completed crawl, not an error.
 
 Follow current worker logs:
 
