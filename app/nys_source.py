@@ -798,6 +798,9 @@ def _candidate_site_identity(
         "about", "and", "associates", "at", "attorney", "attorneys", "firm",
         "group", "law", "legal", "office", "offices", "of", "the",
     }
+    # Do not treat city/state words in a firm name as distinctive brand tokens.
+    generic_name_tokens.update(normalize_name(firm.city).split())
+    generic_name_tokens.update(normalize_name(firm.state).split())
     distinctive_name_tokens = [
         token for token in firm_name.split()
         if len(token) >= 4 and token not in generic_name_tokens
