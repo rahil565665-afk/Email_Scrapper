@@ -1,0 +1,211 @@
+from types import SimpleNamespace
+
+from app.extraction import ExtractedEmail
+from app.main import _email_observation_statement, stats
+from app.models import (
+    CrawledPage,
+    Domain,
+    Email,
+    EmailObservation,
+    Firm,
+    SuppressionEntry,
+)
+
+
+def _site(db, name, domain_name):
+    firm = Firm(
+        name=name,
+        normalized_name=name.casefold(),
+        identity_key=f"test:{domain_name}",
+        city="New York",
+        state="NY",
+    )
+    db.add(firm)
+    db.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain=domain_name,
+        registrable_domain=domain_name,
+        website_url=f"https://{domain_name}",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db.add(domain)
+    db.flush()
+    page = CrawledPage(
+        domain_id=domain.id,
+        url=f"https://{domain_name}/contact",
+        http_status=200,
+        content_type="text/html",
+    )
+    db.add(page)
+    db.flush()
+    return firm, domain, page
+
+
+def _observation(db, firm, domain, page, address, category, confidence=0.95, method="visible_text",
+                 syntax="valid", dns="resolved", mx="mx_found"):
+    email = Email(
+        normalized_email=address,
+        syntax_status=syntax,
+        dns_status=dns,
+        mx_status=mx,
+    )
+    db.add(email)
+    db.flush()
+    db.add(
+        EmailObservation(
+            email_id=email.id,
+            firm_id=firm.id,
+            domain_id=domain.id,
+            page_id=page.id,
+            source_url=page.url,
+            original_representation=address,
+            extraction_method=method,
+            confidence_score=confidence,
+            email_category=category,
+        )
+    )
+    db.flush()
+    return email
+
+
+def test_api_and_export_select_only_one_verified_email_per_website(db_session):
+    firm_a, domain_a, page_a = _site(db_session, "North Law", "northlaw.example")
+    _observation(
+        db_session, firm_a, domain_a, page_a, "jane.doe@northlaw.example",
+        "named_professional", confidence=1.0, method="mailto",
+    )
+    _observation(
+        db_session, firm_a, domain_a, page_a, "billing@northlaw.example",
+        "departmental", confidence=1.0, method="mailto",
+    )
+    _observation(
+        db_session, firm_a, domain_a, page_a, "info@northlaw.example",
+        "general_business", confidence=0.9,
+    )
+    _observation(
+        db_session, firm_a, domain_a, page_a, "unknown@northlaw.example",
+        "general_business", confidence=1.0, method="mailto", dns="unknown", mx="unknown",
+    )
+
+    firm_b, domain_b, page_b = _site(db_session, "South Law", "southlaw.example")
+    _observation(
+        db_session, firm_b, domain_b, page_b, "contact@southlaw.example",
+        "general_business",
+    )
+    db_session.commit()
+
+    rows = db_session.execute(
+        _email_observation_statement().order_by(Domain.registrable_domain)
+    ).all()
+
+    selected = {domain.registrable_domain: email.normalized_email for email, _obs, _firm, domain in rows}
+    assert selected == {
+        "northlaw.example": "info@northlaw.example",
+        "southlaw.example": "contact@southlaw.example",
+    }
+    assert stats(db_session)["emails"] == 2
+
+
+def test_suppressed_first_choice_falls_back_to_next_verified_contact(db_session):
+    firm, domain, page = _site(db_session, "Fallback Law", "fallbacklaw.example")
+    preferred = _observation(
+        db_session, firm, domain, page, "info@fallbacklaw.example", "general_business"
+    )
+    _observation(
+        db_session, firm, domain, page, "intake@fallbacklaw.example", "client_intake"
+    )
+    db_session.add(SuppressionEntry(normalized_email=preferred.normalized_email))
+    db_session.commit()
+
+    rows = db_session.execute(_email_observation_statement()).all()
+
+    assert len(rows) == 1
+    assert rows[0][0].normalized_email == "intake@fallbacklaw.example"
+
+
+def test_crawler_persists_only_mx_verified_addresses_and_reports_one_per_site(db_session, monkeypatch):
+    from app import crawler
+
+    firm = Firm(
+        name="Crawl Law",
+        normalized_name="crawl law",
+        identity_key="test:crawl-law",
+    )
+    db_session.add(firm)
+    db_session.flush()
+    domain = Domain(
+        firm_id=firm.id,
+        domain="crawllaw.example",
+        registrable_domain="crawllaw.example",
+        website_url="https://crawllaw.example/",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.commit()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class AllowRobots:
+        def can_fetch(self, _agent, _url):
+            return True
+
+    monkeypatch.setattr(crawler.httpx, "Client", FakeClient)
+    monkeypatch.setattr(crawler, "_robots", lambda *_args: AllowRobots())
+    monkeypatch.setattr(crawler, "_common_contact_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler, "_sitemap_urls", lambda *_args: [])
+    monkeypatch.setattr(crawler.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        crawler,
+        "_get_limited",
+        lambda _client, url, _limit: SimpleNamespace(
+            status_code=200,
+            url=url,
+            headers={"content-type": "text/html"},
+            content=b"<html><body>Contact</body></html>",
+            text="<html><body>Contact</body></html>",
+        ),
+    )
+    monkeypatch.setattr(
+        crawler,
+        "extract_emails",
+        lambda *_args: [
+            ExtractedEmail("unresolved@crawllaw.example", "unresolved@crawllaw.example",
+                           "visible_text", "contact", 0.95, "general_business"),
+            ExtractedEmail("info@crawllaw.example", "info@crawllaw.example",
+                           "mailto", "contact", 1.0, "general_business"),
+            ExtractedEmail("jane.doe@crawllaw.example", "jane.doe@crawllaw.example",
+                           "mailto", "attorney", 1.0, "named_professional"),
+        ],
+    )
+
+    def validate(address):
+        if address.startswith("unresolved@"):
+            return SimpleNamespace(syntax_status="valid", dns_status="unknown", mx_status="unknown")
+        return SimpleNamespace(syntax_status="valid", dns_status="resolved", mx_status="mx_found")
+
+    monkeypatch.setattr(crawler, "validate_business_email", validate)
+
+    result = crawler.crawl_verified_domain(db_session, domain)
+
+    assert result["emails"] == 1
+    assert {
+        email.normalized_email: (email.syntax_status, email.dns_status, email.mx_status)
+        for email in db_session.query(Email).all()
+    } == {
+        "info@crawllaw.example": ("valid", "resolved", "mx_found"),
+        "jane.doe@crawllaw.example": ("valid", "resolved", "mx_found"),
+    }
+    rows = db_session.execute(_email_observation_statement()).all()
+    assert len(rows) == 1
+    assert rows[0][0].normalized_email == "info@crawllaw.example"
