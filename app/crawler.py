@@ -328,9 +328,38 @@ def _email_candidate_priority(item):
     )
 
 
+def _has_verified_contact(db, domain_id: int) -> bool:
+    return db.scalar(
+        select(EmailObservation.id)
+        .join(Email, Email.id == EmailObservation.email_id)
+        .where(
+            EmailObservation.domain_id == domain_id,
+            Email.syntax_status == "valid",
+            Email.dns_status == "resolved",
+            Email.mx_status == "mx_found",
+            ~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)),
+        )
+        .limit(1)
+    ) is not None
+
+
 def crawl_verified_domain(db,domain):
     started_at = time.monotonic()
     if domain.verification_status!="verified": raise CrawlError("Refusing to crawl an unverified domain",False,"", "unverified_domain")
+    # A verified public result already exists for this website. The site-level
+    # contract is one contact per website, so a refresh must not recrawl it.
+    if _has_verified_contact(db, domain.id):
+        return {
+            "pages": 0,
+            "emails": 1,
+            "duration_seconds": round(time.monotonic()-started_at, 3),
+            "robots_seconds": 0.0,
+            "sitemap_seconds": 0.0,
+            "page_fetch_seconds": 0.0,
+            "email_validation_seconds": 0.0,
+            "stopped_after_verified_email": True,
+            "already_had_verified_email": True,
+        }
     root=domain.website_url
     base=domain.registrable_domain
     headers={"User-Agent":settings.crawl_user_agent,"Accept":"text/html,application/xhtml+xml"}
@@ -541,18 +570,7 @@ def crawl_verified_domain(db,domain):
                 db.execute(stmt.on_conflict_do_nothing(index_elements=["domain_id","url"]))
             db.commit()
         domain.last_crawled_at=utcnow(); db.commit()
-        has_verified_contact = db.scalar(
-            select(EmailObservation.id)
-            .join(Email, Email.id == EmailObservation.email_id)
-            .where(
-                EmailObservation.domain_id == domain.id,
-                Email.syntax_status == "valid",
-                Email.dns_status == "resolved",
-                Email.mx_status == "mx_found",
-                ~Email.normalized_email.in_(select(SuppressionEntry.normalized_email)),
-            )
-            .limit(1)
-        ) is not None
+        has_verified_contact = _has_verified_contact(db, domain.id)
         return {
             "pages": pages,
             "emails": int(has_verified_contact),
