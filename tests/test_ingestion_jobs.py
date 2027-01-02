@@ -22,3 +22,48 @@ def test_worker_claims_one_job(db_session):
     assert job and job.worker_id=="worker-a" and job.status=="running"
     complete_job(db_session,job.id,"worker-a")
     assert db_session.get(CrawlJob,job.id).status=="completed"
+
+
+
+def test_json_importer_accepts_pretty_printed_single_object(tmp_path):
+    from app.ingestion import iter_dataset
+
+    path = tmp_path / "single.json"
+    path.write_text(
+        '{\n  "firm_name": "Example Legal Group",\n  "city": "New York",\n  "state": "NY"\n}',
+        encoding="utf-8",
+    )
+
+    rows = list(iter_dataset(path, "json"))
+
+    assert len(rows) == 1
+    assert rows[0]["firm_name"] == "Example Legal Group"
+    assert rows[0]["city"] == "New York"
+
+
+def test_json_importer_accepts_whitespace_prefixed_array(tmp_path):
+    from app.ingestion import iter_dataset
+
+    path = tmp_path / "array.json"
+    path.write_text(
+        ' \n [\n  {"firm_name": "First Legal Group"},\n  {"firm_name": "Second Legal Group"}\n ]',
+        encoding="utf-8",
+    )
+
+    rows = list(iter_dataset(path, "json"))
+
+    assert [row["firm_name"] for row in rows] == ["First Legal Group", "Second Legal Group"]
+
+
+def test_json_importer_accepts_json_lines(tmp_path):
+    from app.ingestion import iter_dataset
+
+    path = tmp_path / "records.jsonl"
+    path.write_text(
+        '{"firm_name":"First Legal Group"}\n{"firm_name":"Second Legal Group"}\n',
+        encoding="utf-8",
+    )
+
+    rows = list(iter_dataset(path, "json"))
+
+    assert [row["firm_name"] for row in rows] == ["First Legal Group", "Second Legal Group"]

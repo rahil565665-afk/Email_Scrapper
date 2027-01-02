@@ -1,0 +1,79 @@
+name: Python tests
+
+on:
+  push:
+    branches:
+      - main
+      - fix/local-docker-production-readiness
+      - feature/nys-open-data-email-pipeline
+  pull_request:
+    branches:
+      - main
+      - fix/local-docker-production-readiness
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run test suite
+        run: python -m pytest -q
+
+      - name: Run Ruff
+        run: ruff check --select E9,F63,F7,F82 .
+
+  postgres-queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: scraper
+          POSTGRES_USER: scraper
+          POSTGRES_PASSWORD: scraper
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U scraper -d scraper"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://scraper:scraper@localhost:5432/scraper
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run PostgreSQL queue integration tests
+        run: python -m pytest -q tests/test_postgres_queue_integration.py

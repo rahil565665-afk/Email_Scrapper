@@ -2,21 +2,37 @@
 
 A self-hostable pipeline for importing US law-firm records, discovering official websites, responsibly crawling verified websites, extracting publicly published professional business email addresses, checking syntax/DNS/MX, and exporting source-backed results.
 
-The supported full-processing deployment is **Docker Compose on a local computer or Linux VPS**. It runs the API/dashboard, PostgreSQL, shared persistent import storage, and long-running crawler workers together. Vercel can build the dashboard/API function, but it is not the full processing deployment: serverless functions do not share the Docker import volume or run the continuous worker.
+The supported full-processing deployment is **Docker Compose on a local computer or Linux VPS**. It runs the API/dashboard, PostgreSQL, shared persistent import storage, and long-running crawler workers together. Standard Vercel serverless functions and AWS Amplify hosting alone do not replace the continuous worker; Vercel Daemons (beta) are a separate container-worker option with plan-specific quotas and no local persistent storage. Any cloud deployment must provide a durable PostgreSQL database and shared persistent import storage for API/worker services.
 
 Designed to process 100,000+ firm records with streaming imports, indexed PostgreSQL lookups, bounded batches, durable jobs, lease recovery, and horizontally scalable workers. This is a capacity target, not a promise of 100,000 discovered emails. Actual results depend on source coverage, website availability, and published contact information.
+
+
+
+## Engineering documentation
+
+The README is the operator quick-start. The following documents provide the deeper context needed to maintain and safely extend the system:
+
+- [AI handover](docs/AI_HANDOFF.md) — project goal, branch/PR context, known state, limitations, and recommended takeover steps.
+- [Architecture and code map](docs/ARCHITECTURE.md) — services, data flow, database entities, durable jobs, crawler behavior, and module responsibilities.
+- [Development and testing](docs/DEVELOPMENT.md) — Python setup, test commands, Docker smoke tests, database migrations, and safe change process.
+- [Operations runbook](docs/OPERATIONS_RUNBOOK.md) — local startup, NYS import/enrichment, monitoring, review, CSV export, and recovery.
+- [Data sources and responsible use](docs/DATA_SOURCES_AND_COMPLIANCE.md) — source coverage, provenance, OSM licensing context, crawler rules, and email-validation limits.
+- [Project history](docs/PROJECT_HISTORY.md) — major implementation milestones and stacked pull-request structure.
+- [Contributor/AI instructions](AGENTS.md) — repository invariants and data-protection rules for future coding agents.
 
 ## Features
 
 - CSV, JSON array, JSON Lines, and single-object JSON ingestion with provenance.
 - Conservative firm/attorney normalization and deduplication.
 - Explicit websites plus optional OpenStreetMap and administrator-configured search discovery.
-- Confidence scoring and manual review for uncertain domain candidates.
+- Confidence-based automatic domain acceptance; weak and ambiguous matches are automatically skipped rather than blocking the pipeline.
 - PostgreSQL `FOR UPDATE SKIP LOCKED` queue, leases, heartbeats, retries, pause/resume, and multiple workers.
 - Shared persistent file storage so API uploads remain readable by independent workers.
 - Robots-aware, rate-limited, resumable crawling of verified domains only.
-- Extraction from `mailto`, visible text, JSON-LD, and clearly-obfuscated public email text.
-- Syntax, DNS and MX assessment; no SMTP mailbox probing.
+- Extraction from `mailto`, visible text, JSON-LD, common obfuscations, Cloudflare email protection, contact metadata attributes, source markup, and bounded public PDF text.
+- Automatic second-stage content verification of previously skipped OSM website candidates, with page-level identity and location checks before crawling.
+- Strict syntax/DNS/explicit-MX filtering; at most one preferred, source-backed contact email per website; no SMTP mailbox probing.
+- Fast-first crawling: check common contact pages before optional sitemap/Common Crawl expansion, stop after the first syntax/DNS/MX-qualified address, and skip repeat crawls for websites that already have one.
 - Dashboard, audit/error views, suppression list, firm deletion, and streaming CSV export.
 - SSRF guardrails for crawl requests and redirect hops, including blocking internal/non-public IP targets.
 
@@ -111,11 +127,35 @@ The importer also accepts common aliases such as `name`, `law_firm`, `address`, 
 
 For best first-run results, provide the official `website` column when your source dataset has it. Rows without websites are queued for domain discovery. OpenStreetMap discovery is optional and disabled by default; enable `OSM_ENABLED=true` in `.env` only if you want to use its public Overpass service, and keep its use modest. The optional configured JSON search API adapter is available through `DOMAIN_SEARCH_API_URL` and `DOMAIN_SEARCH_API_KEY`. No search-engine result pages are scraped and no domains are guessed from firm names.
 
-The pipeline imports and normalizes rows, discovers candidate domains, pauses uncertain matches for review, crawls accepted domains, stores extracted addresses with the exact source page, and exposes results for filtering/export. An MX record means the domain publishes mail routing; it does not prove an individual mailbox exists or will accept a message.
+The pipeline imports and normalizes rows, crawls explicitly supplied websites automatically, and discovers websites through configured public sources when a website is missing. Strong, unique matches are automatically accepted and crawled; weak or ambiguous matches are recorded as skipped and do not require manual review. Extracted addresses retain their source page. An MX record means the domain publishes mail routing; it does not prove an individual mailbox exists or will accept a message.
+
+### Seed automatically from official New York public data (no CSV upload needed)
+
+The generic CSV uploader also recognizes an uploaded official NYS Attorney Registrations export by its required header fields. When detected, it automatically uses the NYS office-level grouping and queues the same OpenStreetMap enrichment step. You can therefore either use the one-click collector above or upload a downloaded official NYS CSV; do not rename the column headers. The dashboard confirms when this format is detected.
+
+The dashboard has a **Collect public New York law-office data** button. This is the first-party source workflow for starting with an empty database:
+
+1. The worker downloads the official **NYS Attorney Registrations** dataset (dataset ID `eqw2-r5nb`) from the Socrata Open Data API in 50,000-row pages.
+2. It keeps records with a company/office name and a New York office address, groups different attorneys at the same office using company name plus office location, and retains each attorney registration record for provenance.
+3. After the attorney data import completes, the worker downloads the public New York OpenStreetMap PBF extract from Geofabrik. PyOsmium streams objects tagged `office=lawyer`; it does not load the full PBF into memory.
+4. The matcher compares OSM office names and available city, address, phone, and ZIP evidence with the NYS office records. Strong, unique matches become verified domains and are queued for crawling automatically. Weak, ambiguous, social-profile, and directory matches are recorded as automatically skipped; no operator approval is required.
+5. The existing crawler visits accepted websites within its configured page/depth limits and extracts only publicly published email addresses. Email results appear under **Discovered business emails** and can be exported as CSV.
+
+Official source references:
+- NYS Attorney Registrations: https://data.ny.gov/d/eqw2-r5nb
+- NYS Socrata API: https://data.ny.gov/resource/eqw2-r5nb.csv
+- Geofabrik New York OSM extract: https://download.geofabrik.de/north-america/us/new-york.html
+- OpenStreetMap attribution: https://www.openstreetmap.org/copyright
+
+**Important coverage limitations:** The NYS dataset contains attorney registration, company/office, address, phone, status, and admission fields. It does **not** contain a website or email column. It covers people admitted to the New York bar, including attorneys whose offices are outside New York; this workflow deliberately filters to records whose registered office state is NY. The OSM extract is a separate public map dataset and does not list every law office. A firm without a reliable OSM website match remains unmatched; the application does not invent a domain or email address. Accordingly, this workflow will not produce an email for every NYS registration.
+
+The workflow is unattended after it is started: website matching, confidence decisions, crawling, email extraction, and CSV generation run in the background. A candidate that lacks sufficient evidence is safely skipped instead of waiting for manual approval. The first OSM download is a regional PBF file (about 0.5 GB at the time this workflow was added; size changes as the extract is updated). The completed NYS CSV is retained in the shared import volume for provenance; the temporary OSM PBF is removed after a successful enrichment run. A failed OSM enrichment retains the downloaded PBF so a retry does not need to download it again.
+
+The NYS dataset page states that its records are public information under 22 NYCRR 118. Review the NY Open Data terms before commercial reuse. OpenStreetMap data is provided under the ODbL; preserve attribution and assess any share-alike obligations for derivative databases. Public availability does not itself authorize unrestricted marketing.
 
 ### 5. Operate the pipeline
 
-Use the dashboard to start, pause, resume, stop, retry failed jobs, review domain candidates, search results, and export unsuppressed contacts.
+Use the dashboard to start, pause, resume, stop, retry failed jobs, inspect automatically skipped website candidates (for diagnostics only), search results, and export unsuppressed contacts. No domain approval is required.
 
 Useful PowerShell commands:
 
@@ -135,6 +175,8 @@ docker compose up -d --scale worker=2
 # Stop the application but KEEP database and uploaded files
 docker compose down
 ```
+
+A second worker processes a different website in parallel; the queue still prevents two workers from crawling the same website at once. This increases overall multi-site throughput, not the request rate to any single firm's website. Watch Docker memory/CPU and PostgreSQL load before adding more workers. Keep the configured per-site request delay and robots policy intact.
 
 Do not use `docker compose down -v` for routine shutdowns or updates: `-v` deletes the PostgreSQL and import-storage volumes.
 
@@ -182,7 +224,7 @@ Management endpoints require the dashboard session or `X-Admin-Token`; `/health`
 | Statistics | `GET /api/stats` |
 | Pause/resume/stop/start | `POST /api/pipeline/{pause,resume,stop,start}` |
 | Retry failed jobs | `POST /api/jobs/retry-failed` |
-| Review domain candidates | `GET /api/domain-candidates` |
+| Inspect automatically skipped website candidates | `GET /api/domain-candidates?status=auto_skipped` |
 | Manually assign a website | `POST /api/firms/{firm_id}/domain` |
 | Browse firms/emails | `GET /api/firms`, `GET /api/emails` |
 | Export unsuppressed contacts | `GET /api/export.csv` |

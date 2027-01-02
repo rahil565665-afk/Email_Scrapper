@@ -19,10 +19,13 @@ dependencies = [
   "tldextract==5.3.0",
   "rapidfuzz==3.13.0",
   "ijson==3.4.0",
+  "osmium==4.4.0",
+  "pypdf==5.6.1",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra"
 markers = ["performance: opt-in scale and throughput checks"]
 

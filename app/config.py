@@ -27,11 +27,20 @@ class Settings(BaseSettings):
     import_batch_size: int = 500
     max_import_bytes: int = 536_870_912
 
-    crawl_max_pages: int = 8
-    crawl_max_depth: int = 2
-    crawl_request_delay_seconds: float = 2.0
+    crawl_max_pages: int = 20
+    crawl_max_depth: int = 3
+    crawl_request_delay_seconds: float = 1.0
     crawl_timeout_seconds: float = 15.0
+    # Try the homepage/contact paths first; only consult the sitemap when
+    # those fast, high-signal pages have not produced an MX-verified address.
+    crawl_fast_page_limit: int = 4
+    crawl_max_page_requests_per_site: int = 8
+    crawl_sitemap_timeout_seconds: float = 4.0
+    crawl_sitemap_max_documents: int = 2
+    crawl_sitemap_max_urls: int = 50
+    crawl_sitemap_max_contact_urls: int = 8
     crawl_max_response_bytes: int = 3_145_728
+    crawl_pdf_max_pages: int = 25
     crawl_max_redirects: int = 5
     crawl_user_agent: str = "LawFirmResearchBot/1.0 (+mailto:operator@example.com)"
     crawl_global_concurrency: int = 10
@@ -43,6 +52,9 @@ class Settings(BaseSettings):
     domain_search_api_key: str = ""
     common_crawl_index_url: str = ""
     common_crawl_max_urls: int = 100
+    # Official New York public-data enrichment. No paid API key is required.
+    nys_soda_app_token: str = ""
+    nys_osm_pbf_url: str = "https://download.geofabrik.de/north-america/us/new-york-latest.osm.pbf"
 
     @model_validator(mode="after")
     def validate_local_production_stack(self):
