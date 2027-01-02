@@ -107,9 +107,9 @@ The feature branch now uses a fast-first, one-verified-contact-per-site crawl pa
 - The conventional contact/team paths are seeded before sitemap discovery. Sitemaps are deferred until the initial page pass fails to yield an MX-qualified address and are bounded by a per-document timeout, document count, and URL count.
 - Extracted candidates on a page are sorted by contact category/confidence/source method. The crawler stores the first address that passes syntax, resolved DNS, and explicit MX checks, then closes remaining queued URLs for that site. It does not weaken email validation or add SMTP probing.
 - A prior unsuppressed valid/resolved/MX-found observation satisfies the site requirement and prevents repeat HTTP crawling during future refresh jobs.
-- The first page request no longer incurs an artificial sleep; the configured delay is preserved between further requests to the same site. No parallel requests are issued to a single website.
+- The configured request delay is preserved before the first page request (after robots retrieval), between subsequent page requests, and between sitemap documents. No parallel requests are issued to a single website.
 - Optional Common Crawl seeding is performed only when the ordinary crawl did not find a verified address.
-- Worker and crawler logs include queue wait, total runtime, robots/sitemap/page-fetch/DNS-validation timings. Use these to distinguish backlog from slow target sites or DNS.
+- Worker and crawler logs include queue wait, total runtime, request count, robots/sitemap/page-fetch/DNS-validation timings. Use these to distinguish backlog from slow target sites or DNS.
 - Multiple worker replicas can process different sites concurrently, while queue logic serializes by registrable website (including separate firm records that point to the same domain). Increase replicas gradually after measuring host resources.
 - Common Crawl URL-index enrichment is deferred until the ordinary crawl has no verified address and no ordinary queued pages remain; this avoids delaying contact-page results or sitemap/internal-page work.
 
