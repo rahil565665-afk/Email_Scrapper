@@ -117,3 +117,41 @@ def test_crawl_job_does_not_queue_continuation_when_no_urls_remain(db_session, m
 
     assert result == {"pages": 3, "emails": 1, "continuation_queued": False}
     assert db_session.query(CrawlJob).filter_by(domain_id=domain.id).count() == 0
+
+
+
+def test_blocked_crawl_does_not_schedule_continuation(db_session, monkeypatch):
+    firm = _firm(db_session)
+    domain = Domain(
+        firm_id=firm.id,
+        domain="blockedfirm.example",
+        registrable_domain="blockedfirm.example",
+        website_url="https://blockedfirm.example",
+        discovery_source="test",
+        verification_status="verified",
+    )
+    db_session.add(domain)
+    db_session.flush()
+    db_session.add(
+        CrawlUrl(
+            domain_id=domain.id,
+            url="https://blockedfirm.example/contact",
+            depth=1,
+            priority=100,
+            status="queued",
+        )
+    )
+    db_session.commit()
+
+    monkeypatch.setattr(worker, "seed_common_crawl_urls", lambda _db, _domain: 0)
+    monkeypatch.setattr(
+        worker,
+        "crawl_verified_domain",
+        lambda _db, _domain: {"pages": 0, "emails": 0, "blocked": True},
+    )
+    job = SimpleNamespace(job_type="crawl", domain_id=domain.id, id=12347)
+
+    result = worker.process_job(db_session, job)
+
+    assert result["blocked"] is True
+    assert db_session.query(CrawlJob).filter_by(domain_id=domain.id).count() == 0
