@@ -64,7 +64,16 @@ def _clean_url(url):
     url,_=urldefrag(url)
     p=urlparse(url)
     if p.scheme not in {"http","https"} or not p.hostname: return None
-    if p.path.lower().endswith((".jpg",".jpeg",".png",".gif",".zip",".doc",".docx",".xls",".xlsx",".ppt",".pptx")): return None
+    # Do not queue static assets: they cannot contain crawlable page text and can
+    # otherwise consume most of the per-site request budget on media-heavy sites.
+    static_asset_suffixes = (
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".avif", ".bmp",
+        ".ico", ".tif", ".tiff", ".css", ".js", ".mjs", ".cjs",
+        ".woff", ".woff2", ".ttf", ".otf", ".eot",
+        ".mp3", ".mp4", ".mpeg", ".mpg", ".webm", ".wav", ".ogg", ".mov", ".avi",
+        ".zip", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    )
+    if p.path.lower().endswith(static_asset_suffixes): return None
     if any(x in p.path.lower() for x in ("/login","/wp-admin","/calendar","/events/")): return None
     return p._replace(query="",fragment="").geturl()
 
@@ -427,6 +436,13 @@ def crawl_verified_domain(db,domain):
                 if not row:
                     break
             url=row.url
+            # Older queue rows may still contain media URLs from before the
+            # static-asset filter was introduced. Close them without an HTTP request.
+            if not _clean_url(url):
+                row.status="skipped"
+                row.last_error="Non-page static asset URL excluded from crawling"
+                db.commit()
+                continue
             if url in visited:
                 row.status="skipped"; db.commit(); continue
             visited.add(url)
