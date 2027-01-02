@@ -185,3 +185,28 @@ def test_streaming_csv_uses_independent_session_and_sanitizes_cells(tmp_path, mo
         assert "contact@formula-firm.example" in body
     finally:
         engine.dispose()
+
+
+
+def test_dashboard_email_count_excludes_suppressed_addresses(db_session):
+    from app import main
+    from app.models import SuppressionEntry
+
+    first = Email(
+        normalized_email="keep@smith-law.example",
+        syntax_status="valid",
+        dns_status="resolved",
+        mx_status="mx_found",
+    )
+    suppressed = Email(
+        normalized_email="remove@smith-law.example",
+        syntax_status="valid",
+        dns_status="resolved",
+        mx_status="mx_found",
+    )
+    db_session.add_all([first, suppressed])
+    db_session.flush()
+    db_session.add(SuppressionEntry(normalized_email=suppressed.normalized_email))
+    db_session.commit()
+
+    assert main.stats(db_session)["emails"] == 1
