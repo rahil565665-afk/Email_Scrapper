@@ -26,18 +26,18 @@ def renew_lease(db:Session,job_id:int,worker_id:str)->bool:
 def claim_next_job(db: Session, worker_id: str) -> CrawlJob | None:
     now = utcnow()
 
-    # Ensure the singleton state row exists before taking the transaction-level
-    # advisory lock; creating it here must not commit and release that lock.
+    # Serialize even the first-time singleton-row creation. Two workers may
+    # start together against a fresh database; locking after a missing-row
+    # read would let both race on PipelineState(id=1).
+    is_postgresql = db.get_bind().dialect.name == "postgresql"
+    if is_postgresql:
+        db.execute(text("SELECT pg_advisory_xact_lock(739182640)"))
+
     state = db.get(PipelineState, 1)
     if state is None:
         state = PipelineState(id=1, mode="running")
         db.add(state)
-        db.commit()
-        state = db.get(PipelineState, 1)
-
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(text("SELECT pg_advisory_xact_lock(739182640)"))
-        db.refresh(state)
+        db.flush()
 
     # Reap expired (and malformed NULL-lease) jobs while holding the same lock
     # used for claims. This prevents multiple workers from racing the same lease.
