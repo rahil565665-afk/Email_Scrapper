@@ -362,6 +362,13 @@ def crawl_verified_domain(db,domain):
             except httpx.HTTPError as exc:
                 row.status="queued"; row.last_error=str(exc)[:1000]; db.commit()
                 raise CrawlError(str(exc),True,category="network_error") from exc
+            except CrawlError as exc:
+                row.last_error = str(exc)[:1000]
+                row.status = "queued" if exc.retryable else "skipped"
+                db.commit()
+                if exc.retryable:
+                    raise
+                continue
             if response.status_code==429:
                 retry=response.headers.get("Retry-After")
                 try: retry=float(retry)
@@ -369,8 +376,10 @@ def crawl_verified_domain(db,domain):
                 row.status="queued"; row.last_http_status=429; db.commit()
                 raise CrawlError("HTTP 429 rate limited",True,retry,"http_429")
             if response.status_code in (401,403):
-                row.status="blocked"; row.last_http_status=response.status_code; db.commit()
-                raise CrawlError(f"Access blocked: HTTP {response.status_code}",False,category="http_blocked")
+                row.status="blocked"; row.last_http_status=response.status_code
+                row.last_error=f"Access blocked: HTTP {response.status_code}"
+                db.commit()
+                continue
             if response.status_code>=500:
                 row.status="queued"; row.last_http_status=response.status_code; db.commit()
                 raise CrawlError(f"Server error HTTP {response.status_code}",True,category="http_5xx")
