@@ -745,7 +745,7 @@ def _candidate_site_identity(
     site: dict[str, Any],
     duplicate_name_city: bool = False,
 ) -> dict[str, Any]:
-    """Require visible site identity plus corroborating location evidence."""
+    """Require visible site identity plus independent office-location evidence."""
     firm_name = normalize_name(firm.name)
     if len(firm_name) < 8 or len(firm_name.split()) < 2:
         return {"accepted": False, "reason": "firm_name_too_generic"}
@@ -763,17 +763,19 @@ def _candidate_site_identity(
     header_score = max(header_scores, default=0)
     body_normalized = normalize_name(body)
     body_phrase_match = bool(body_normalized and firm_name in body_normalized)
+
     city = normalize_name(firm.city)
     city_match_on_page = bool(city and len(city) >= 4 and city in body_normalized)
-
-    body_digits = re.sub(r"\D", "", body)
+    body_digits = re.sub(r"\\D", "", body)
     firm_phone = normalize_phone(firm.phone)
     phone_match_on_page = bool(firm_phone and firm_phone in body_digits)
     firm_zip = normalize_zip(firm.zip_code)
     zip_match_on_page = bool(firm_zip and firm_zip in body_digits)
     address = normalize_address(firm.address)
     address_match_on_page = bool(
-        address and len(address) >= 10 and fuzz.partial_ratio(address, normalize_address(body) or "") >= 90
+        address
+        and len(address) >= 10
+        and fuzz.partial_ratio(address, normalize_address(body) or "") >= 90
     )
     page_location_signal = phone_match_on_page or zip_match_on_page or address_match_on_page
 
@@ -786,21 +788,61 @@ def _candidate_site_identity(
     osm_city_match = bool(old_evidence.get("city_match"))
     prior_location_signal = osm_city_match and osm_location_signal
     strong_heading = header_score >= 92
-    supported_location = city_match_on_page or page_location_signal or (
-        prior_location_signal and candidate.confidence_score >= 65
-    )
+
+    # A domain containing a distinctive firm-name token is useful corroboration,
+    # but it is never sufficient by itself to accept a website.
+    domain_label = registrable_domain(candidate.candidate_url).split(".", 1)[0].casefold()
+    generic_name_tokens = {
+        "about", "and", "associates", "at", "attorney", "attorneys", "firm",
+        "group", "law", "legal", "office", "offices", "of", "the",
+    }
+    distinctive_name_tokens = [
+        token for token in firm_name.split()
+        if len(token) >= 4 and token not in generic_name_tokens
+    ]
+    domain_name_tokens = [
+        token for token in distinctive_name_tokens
+        if token in domain_label
+    ]
+    domain_name_match = bool(domain_name_tokens)
 
     # Identically named firms in one city need page-level location corroboration.
     if duplicate_name_city and not page_location_signal:
         return {
             "accepted": False,
             "reason": "duplicate_firm_name_requires_page_level_location_match",
-            "header_score": header_score,
+            "header_score": round(header_score, 2),
             "city_match_on_page": city_match_on_page,
+            "domain_name_match": domain_name_match,
+            "domain_name_tokens": domain_name_tokens,
         }
 
-    accepted = (strong_heading and supported_location) or (
-        body_phrase_match and (page_location_signal or (city_match_on_page and prior_location_signal))
+    supported_location = city_match_on_page or page_location_signal or (
+        prior_location_signal and candidate.confidence_score >= 65
+    )
+    strong_brand_and_page_location = (
+        domain_name_match and city_match_on_page and page_location_signal
+    )
+    strong_brand_with_osm_location = (
+        domain_name_match
+        and city_match_on_page
+        and prior_location_signal
+        and header_score >= 80
+    )
+    exact_brand_and_osm_identity = (
+        domain_name_match
+        and strong_heading
+        and body_phrase_match
+        and prior_location_signal
+        and candidate.confidence_score >= 55
+    )
+
+    accepted = (
+        (strong_heading and supported_location)
+        or (body_phrase_match and (page_location_signal or (city_match_on_page and prior_location_signal)))
+        or strong_brand_and_page_location
+        or strong_brand_with_osm_location
+        or exact_brand_and_osm_identity
     )
     return {
         "accepted": bool(accepted),
@@ -811,10 +853,11 @@ def _candidate_site_identity(
         "phone_match_on_page": phone_match_on_page,
         "zip_match_on_page": zip_match_on_page,
         "address_match_on_page": address_match_on_page,
+        "domain_name_match": domain_name_match,
+        "domain_name_tokens": domain_name_tokens,
         "pages_inspected": int(site.get("pages") or 0),
         "title": title[:300],
     }
-
 
 def recheck_skipped_website_candidates(
     db,
