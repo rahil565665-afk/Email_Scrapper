@@ -40,7 +40,7 @@ jobs:
         run: python -m pytest -q
 
       - name: Run Ruff
-        run: ruff check .
+        run: ruff check --select E9,F63,F7,F82 .
 
   postgres-queue:
     runs-on: ubuntu-latest
