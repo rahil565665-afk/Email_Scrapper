@@ -46,11 +46,16 @@ python -m pytest tests/test_nys_ingestion.py -q
 python -m pytest tests/test_nys_seed_endpoint.py -q
 python -m pytest tests/test_crawler_policy.py -q
 python -m pytest tests/test_email_export_dedup.py -q
+python -m pytest tests/test_email_selection.py -q
+python -m pytest tests/test_worker_discovery.py -q
+python -m pytest tests/test_validation.py -q
 ```
 
 These focused commands are examples for the NYS/crawler/export regression tests. Run the full suite before calling a change validated.
 
 Automatic discovery changes should test these outcomes: supplied website/domain columns enqueue a crawl; strong unique NYS/OSM matches are accepted and queued; duplicate-name/city ties are skipped; weak candidates become `auto_skipped` instead of `pending`; and pre-existing pending candidates are processed by the worker's one-time resolution job.
+
+Crawl-performance regression tests should also prove: a first-page MX-qualified email ends the site's crawl immediately; invalid/no-MX/suppressed candidates do not satisfy the stop condition; sitemaps are deferred until fast contact pages fail; an existing qualified, unsuppressed email suppresses repeat HTTP crawling; and Common Crawl is not called once a usable email is found. Keep these tests mocked—do not use external websites in CI.
 
 Run lint when available:
 
