@@ -53,6 +53,36 @@ No paid API credential is required for the core NYS/Socrata + Geofabrik OSM work
 
 The crawler visits at most `CRAWL_MAX_PAGES` pages per job (default 20). When allowed same-domain URLs remain queued at the end of a batch, the worker automatically queues a continuation job. The worker should therefore keep processing the site's eligible sitemap/internal pages in bounded batches until the URL queue is exhausted. Public PDF pages found through a sitemap or internal link are eligible for bounded text extraction, up to `CRAWL_PDF_MAX_PAGES` (default 25).
 
+### Fast path and latency diagnostics
+
+The crawler checks common contact/team paths first. It does not fetch a sitemap before that first pass. By default it starts sitemap fallback after four unsuccessful pages; sitemap lookup is capped at 4 seconds per document, 2 documents, and 50 candidate URLs. As soon as one address passes syntax, DNS resolution, and explicit MX validation, it saves the page evidence and stops crawling that website. Websites with an existing unsuppressed qualifying email are skipped on later refreshes without making HTTP requests. Optional Common Crawl URL-index lookup is deferred until the ordinary crawl found no qualifying address.
+
+The first page request has no artificial sleep; subsequent page requests to that same website still respect `CRAWL_REQUEST_DELAY_SECONDS`. Robots rules, same-site/SSRF checks, response limits, and DNS/MX requirements are unchanged.
+
+Each completed crawl job now logs timing fields: `robots_seconds`, `sitemap_seconds`, `page_fetch_seconds`, `email_validation_seconds`, `duration_seconds`, plus `queue_wait` and `run_time` at the worker level. Use the component that is actually high to locate the bottleneck:
+- High `queue_wait`: the worker is busy with other websites; consider a second worker.
+- High `page_fetch_seconds`: the target site's network/server response is slow.
+- High `robots_seconds`: the site is slow or not responding to its robots request; crawling cannot safely skip this check.
+- High `sitemap_seconds`: fallback sitemap requests are slow; the new bounded limits cap this stage.
+- High `email_validation_seconds`: DNS/MX is slow; do not weaken the positive-MX requirement to hide it.
+
+To view recent job timing records in PowerShell:
+
+```powershell
+docker compose logs --since=30m worker | Select-String "Completed job"
+```
+
+### Increase throughput across different websites
+
+One worker processes one job at a time. After the stack is stable and resource usage is acceptable, add a second worker:
+
+```powershell
+docker compose up -d --scale worker=2
+docker compose ps
+```
+
+The database queue permits different websites to run in parallel, while only one active crawl per website is allowed. This improves total list throughput; it does not send parallel requests to the same firm's site. Add workers gradually and watch CPU, RAM, database connections, and network use.
+
 Follow current worker logs:
 
 ```powershell
